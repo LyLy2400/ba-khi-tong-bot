@@ -89,20 +89,16 @@ async function updateStats() {
       category = await guild.channels.create({ name: '╔═══『 📊 THỐNG KÊ 』═══╗', type: ChannelType.GuildCategory });
     }
 
+    // Tự động xóa kênh ngày giờ cũ (bắt đầu bằng 📅) nếu còn
+    const oldDateCh = guild.channels.cache.find(c => c.type === ChannelType.GuildVoice && c.name.startsWith('📅'));
+    if (oldDateCh) await oldDateCh.delete().catch(() => {});
+
     const total = guild.memberCount;
     const online = guild.members.cache.filter(m => m.presence?.status === 'online').size;
     const offline = guild.members.cache.filter(m => !m.presence || m.presence.status === 'offline').size;
     const idle = guild.members.cache.filter(m => m.presence?.status === 'idle').size;
 
-    const now = new Date(Date.now() + 7 * 3600 * 1000);
-    const dd = String(now.getUTCDate()).padStart(2, '0');
-    const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-    const yyyy = now.getUTCFullYear();
-    const hh = String(now.getUTCHours()).padStart(2, '0');
-    const mi = String(now.getUTCMinutes()).padStart(2, '0');
-
     const stats = [
-      { key: 'date', name: `📅｜Khí Trời Hôm Nay: ${hh}:${mi} - ${dd}/${mm}/${yyyy}` },
       { key: 'total', name: `👥｜Tổng Thành Viên: ${total}` },
       { key: 'status', name: `🟢｜Online: ${online}  ⚫｜Offline: ${offline}  🌙｜Treo: ${idle}` }
     ];
@@ -127,7 +123,6 @@ async function updateStats() {
   }
 }
 function getPrefix(key) {
-  if (key === 'date') return '📅';
   if (key === 'total') return '👥';
   return '🟢';
 }
@@ -339,7 +334,7 @@ client.on('interactionCreate', async (interaction) => {
   if (cmd === 'setupstats') {
     await interaction.deferReply({ ephemeral: true });
     await updateStats();
-    return interaction.editReply('✅ Đã tạo/cập nhật kênh thống kê trong danh mục **📊 THỐNG KÊ**.');
+    return interaction.editReply('✅ Đã cập nhật kênh thống kê (chỉ còn Tổng Thành Viên và Online/Offline).');
   }
 
   if (cmd === 'setuprole') {
