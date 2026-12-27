@@ -89,16 +89,18 @@ async function updateStats() {
       category = await guild.channels.create({ name: '╔═══『 📊 THỐNG KÊ 』═══╗', type: ChannelType.GuildCategory });
     }
 
-    // Tự động xóa kênh ngày giờ cũ (bắt đầu bằng 📅) nếu còn
-    const oldDateCh = guild.channels.cache.find(c => c.type === ChannelType.GuildVoice && c.name.startsWith('📅'));
-    if (oldDateCh) await oldDateCh.delete().catch(() => {});
-
     const total = guild.memberCount;
     const online = guild.members.cache.filter(m => m.presence?.status === 'online').size;
     const offline = guild.members.cache.filter(m => !m.presence || m.presence.status === 'offline').size;
     const idle = guild.members.cache.filter(m => m.presence?.status === 'idle').size;
 
+    const now = new Date(Date.now() + 7 * 3600 * 1000); // Giờ VN GMT+7
+    const dd = String(now.getUTCDate()).padStart(2, '0');
+    const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
+    const yyyy = now.getUTCFullYear();
+
     const stats = [
+      { key: 'date', name: `📅｜${dd}/${mm}/${yyyy}｜Khí Trời Hôm Nay` },
       { key: 'total', name: `👥｜Tổng Thành Viên: ${total}` },
       { key: 'status', name: `🟢｜Online: ${online}  ⚫｜Offline: ${offline}  🌙｜Treo: ${idle}` }
     ];
@@ -114,7 +116,7 @@ async function updateStats() {
             { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.Connect] }
           ]
         });
-      } else {
+      } else if (ch.name !== s.name) {
         await ch.setName(s.name).catch(() => {});
       }
     }
@@ -123,6 +125,7 @@ async function updateStats() {
   }
 }
 function getPrefix(key) {
+  if (key === 'date') return '📅';
   if (key === 'total') return '👥';
   return '🟢';
 }
@@ -334,7 +337,7 @@ client.on('interactionCreate', async (interaction) => {
   if (cmd === 'setupstats') {
     await interaction.deferReply({ ephemeral: true });
     await updateStats();
-    return interaction.editReply('✅ Đã cập nhật kênh thống kê (chỉ còn Tổng Thành Viên và Online/Offline).');
+    return interaction.editReply('✅ Đã cập nhật kênh thống kê (chỉ hiện ngày, bỏ giờ).');
   }
 
   if (cmd === 'setuprole') {
