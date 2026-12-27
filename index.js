@@ -17,7 +17,7 @@ let aiModel = null;
 if (process.env.GEMINI_API_KEY) {
   const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
   aiModel = genAI.getGenerativeModel({
-    model: 'gemini-2.5-flash',
+    model: 'gemini-3.5-flash-lite',
     systemInstruction: 'Bạn là Hệ Thống Bá Khí — trợ lý AI của tông môn Bá Khí Tông trong Discord. Hãy trả lời ngắn gọn, hài hước, ngang tàng, đậm chất tu tiên/võ hiệp (xưng bản tọa, gọi người khác là đạo hữu/tiểu bối). Luôn khích lệ tinh thần khí phách, không cúi đầu.'
   });
   console.log('✅ Đã khởi tạo Gemini AI!');
