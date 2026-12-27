@@ -7,7 +7,7 @@ const express = require('express');
 
 // ====== WEB KEEP-ALIVE 24/7 ======
 const app = express();
-app.get('/', (req, res) => res.send('🐉 Bá Khí Tông Vệ Binh đang vận công 24/7!'));
+app.get('/', (req, res) => res.send('🐉 Hệ Thống Bá Khí đang vận công 24/7!'));
 const port = process.env.PORT || 3000;
 app.listen(port, () => console.log(`Web keep-alive cổng ${port}`));
 
@@ -30,8 +30,8 @@ const spamMap = new Map();
 
 // ====== DANH SÁCH LỆNH ======
 const commands = [
-  new SlashCommandBuilder().setName('help').setDescription('Hướng dẫn sử dụng bot Bá Khí Tông'),
-  new SlashCommandBuilder().setName('ping').setDescription('Kiểm tra tốc độ bot'),
+  new SlashCommandBuilder().setName('help').setDescription('Hướng dẫn sử dụng Hệ Thống Bá Khí'),
+  new SlashCommandBuilder().setName('ping').setDescription('Kiểm tra tốc độ hệ thống'),
   new SlashCommandBuilder().setName('serverinfo').setDescription('Thông tin server Bá Khí Tông'),
   new SlashCommandBuilder().setName('userinfo').setDescription('Thông tin thành viên').addUserOption(o => o.setName('user').setDescription('Chọn người').setRequired(false)),
   new SlashCommandBuilder().setName('homnay').setDescription('Xem ngày giờ Việt Nam hôm nay'),
@@ -51,14 +51,14 @@ const commands = [
     .addIntegerOption(o => o.setName('phut').setDescription('Số phút').setRequired(true).setMinValue(1).setMaxValue(10080)),
   new SlashCommandBuilder().setName('slowmode').setDescription('Đặt slowmode kênh (Mod)').setDefaultMemberPermissions(PermissionFlagsBits.ManageChannels)
     .addIntegerOption(o => o.setName('giay').setDescription('Giây (0 tắt)').setRequired(true).setMinValue(0).setMaxValue(21600)),
-  new SlashCommandBuilder().setName('say').setDescription('Bot nói thay (Admin)').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+  new SlashCommandBuilder().setName('say').setDescription('Hệ thống nói thay (Admin)').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addStringOption(o => o.setName('noidung').setDescription('Nội dung').setRequired(true)),
 ].map(c => c.toJSON());
 
 // ====== READY ======
 client.once('ready', async () => {
-  console.log(`🐉 Bot online: ${client.user.tag}`);
-  client.user.setActivity('Bá Khí Tông', { type: ActivityType.Watching });
+  console.log(`🐉 Hệ Thống Bá Khí online: ${client.user.tag}`);
+  client.user.setActivity('Hệ Thống Bá Khí', { type: ActivityType.Watching });
 
   try {
     if (GUILD_ID) {
@@ -84,9 +84,21 @@ async function updateStats() {
     const guild = await client.guilds.fetch(GUILD_ID);
     await guild.members.fetch();
 
-    let category = guild.channels.cache.find(c => c.type === ChannelType.GuildCategory && c.name.includes('THỐNG KÊ'));
+    // Tìm category hiện tại của các kênh thống kê để đổi tên (tránh nhầm với category thông báo)
+    const existingTotal = guild.channels.cache.find(c => c.type === ChannelType.GuildVoice && c.name.startsWith('👥'));
+    const existingStatus = guild.channels.cache.find(c => c.type === ChannelType.GuildVoice && c.name.startsWith('🟢'));
+    const existingDate = guild.channels.cache.find(c => c.type === ChannelType.GuildVoice && c.name.startsWith('📅'));
+
+    let category = existingTotal?.parent || existingStatus?.parent || existingDate?.parent;
     if (!category) {
-      category = await guild.channels.create({ name: '╔═══『 📊 THỐNG KÊ 』═══╗', type: ChannelType.GuildCategory });
+      category = guild.channels.cache.find(c => c.type === ChannelType.GuildCategory && c.name.includes('THỐNG KÊ'));
+    }
+
+    const NEW_CAT_NAME = '╔═══『 🐉 BÁ KHÍ TÔNG 』═══╗';
+    if (!category) {
+      category = await guild.channels.create({ name: NEW_CAT_NAME, type: ChannelType.GuildCategory });
+    } else if (category.name !== NEW_CAT_NAME) {
+      await category.setName(NEW_CAT_NAME).catch(() => {});
     }
 
     const total = guild.memberCount;
@@ -101,7 +113,7 @@ async function updateStats() {
 
     const stats = [
       { key: 'date', name: `📅｜${dd}/${mm}/${yyyy}｜Khí Trời Hôm Nay` },
-      { key: 'total', name: `👥｜Tổng Thành Viên: ${total}` },
+      { key: 'total', name: `👥｜Tổng Đệ Tử: ${total}` },
       { key: 'status', name: `🟢｜Online: ${online}  ⚫｜Offline: ${offline}  🌙｜Treo: ${idle}` }
     ];
 
@@ -116,8 +128,9 @@ async function updateStats() {
             { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.Connect] }
           ]
         });
-      } else if (ch.name !== s.name) {
-        await ch.setName(s.name).catch(() => {});
+      } else {
+        if (ch.name !== s.name) await ch.setName(s.name).catch(() => {});
+        if (ch.parentId !== category.id) await ch.setParent(category.id, { lockPermissions: false }).catch(() => {});
       }
     }
   } catch (e) {
@@ -222,9 +235,9 @@ client.on('interactionCreate', async (interaction) => {
 
   if (cmd === 'help') {
     const embed = new EmbedBuilder()
-      .setTitle('🐉 BÁ KHÍ TÔNG VỆ BINH — HƯỚNG DẪN')
+      .setTitle('🐉 HỆ THỐNG BÁ KHÍ — HƯỚNG DẪN')
       .setColor(0xE74C3C)
-      .setDescription('Bot tổng quản 24/7 của Bá Khí Tông.')
+      .setDescription('Hệ Thống Bá Khí — quản lý 24/7 của Bá Khí Tông.')
       .addFields(
         { name: 'Tiện ích', value: '`/help` `/ping` `/serverinfo` `/userinfo` `/homnay` `/poll`' },
         { name: 'Quản trị (Mod)', value: '`/clear` `/kick` `/ban` `/timeout` `/slowmode`' },
@@ -337,7 +350,7 @@ client.on('interactionCreate', async (interaction) => {
   if (cmd === 'setupstats') {
     await interaction.deferReply({ ephemeral: true });
     await updateStats();
-    return interaction.editReply('✅ Đã cập nhật kênh thống kê (chỉ hiện ngày, bỏ giờ).');
+    return interaction.editReply('✅ Hệ Thống Bá Khí đã cập nhật: Danh mục **🐉 BÁ KHÍ TÔNG**, kênh **Tổng Đệ Tử**, bỏ giờ.');
   }
 
   if (cmd === 'setuprole') {
@@ -356,7 +369,7 @@ client.on('interactionCreate', async (interaction) => {
     for (const r of roles.slice(0, 5)) {
       row.addComponents(new ButtonBuilder().setCustomId(`role_${r.id}`).setLabel(r.name).setStyle(ButtonStyle.Primary));
     }
-    await interaction.reply({ content: '✅ Đã gửi bảng chọn role.', ephemeral: true });
+    await interaction.reply({ content: '✅ Hệ thống đã gửi bảng chọn role.', ephemeral: true });
     return interaction.channel.send({ embeds: [embed], components: [row] });
   }
 });
