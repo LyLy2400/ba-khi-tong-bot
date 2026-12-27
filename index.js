@@ -45,7 +45,7 @@ const tempVoices = new Map();
 const spamMap = new Map();
 const activeSessions = new Map();
 const recentLogCache = new Set();
-const pendingModActions = new Map(); // id -> { type, executorId, targetId, reason }
+const pendingModActions = new Map();
 
 // ====== BỘ NHỚ DÀI HẠN ======
 let memoryStore = { users: {}, globalRules: [] };
@@ -110,7 +110,6 @@ function formatMentionsForAI(text, message) {
   }).trim();
 }
 
-// ====== KIỂM TRA QUYỀN TÔNG CHỦ ======
 function isTongChuMember(member) {
   if (!member) return false;
   if (member.id === member.guild.ownerId) return true;
@@ -186,14 +185,32 @@ function summarizePermissions(perms) {
   return flags.length ? flags.join(', ') : '(quyền cơ bản)';
 }
 
-// ====== TẠO / CHỈNH ROLE & QUYỀN TỰ ĐỘNG ======
+// ====== TẠO / CHỈNH ROLE TỰ ĐỘNG ======
 async function ensureRole(guild, { keyword, name, color, permissions = [], hoist = true }) {
   let role = guild.roles.cache.find(r => r.name.toLowerCase().includes(keyword.toLowerCase()));
   if (!role) {
-    role = await guild.roles.create({ name, color, hoist, permissions: [] }).catch(() => null);
+    role = await guild.roles.create({
+      name,
+      colors: { primaryColor: color },
+      hoist,
+      permissions: [],
+      reason: 'Hệ Thống Bá Khí tự khởi tạo role'
+    }).catch(err => {
+      console.log(`⚠️ Lỗi tạo role ${name}:`, err.message);
+      return null;
+    });
+    if (role) console.log(`✅ Đã tạo role: ${role.name}`);
   } else {
-    if (role.name !== name || role.hexColor !== color) {
-      await role.edit({ name, color, hoist }).catch(() => {});
+    try {
+      if (role.name !== name || role.hexColor !== color || role.hoist !== hoist) {
+        await role.edit({
+          name,
+          colors: { primaryColor: color },
+          hoist
+        });
+      }
+    } catch (e) {
+      console.log(`⚠️ Không thể sửa thông tin role ${role.name}:`, e.message);
     }
   }
   if (!role) return null;
@@ -210,23 +227,17 @@ async function setupRolesAndPermissions(guild) {
   try {
     console.log('🛠️ Đang thiết lập role & quyền hệ thống Bá Khí Tông...');
     const everyone = guild.roles.everyone;
+    const me = guild.members.me;
 
-    // 1. Role Bot: ⚙️ Hệ Thống Bá Khí
-    let botRole = guild.roles.cache.find(r => r.name.toLowerCase().includes('hệ thống bá khí') || r.name.toLowerCase().includes('khôi lỗi ly'));
-    if (!botRole) {
-      botRole = await guild.roles.create({
-        name: '⚙️ Hệ Thống Bá Khí',
-        color: 0xFFD700,
-        hoist: true,
-        permissions: [PermissionFlagsBits.Administrator]
-      }).catch(() => null);
-    } else {
-      await botRole.edit({ name: '⚙️ Hệ Thống Bá Khí', color: 0xFFD700, hoist: true }).catch(() => {});
-      await botRole.setPermissions([PermissionFlagsBits.Administrator]).catch(() => {});
+    // 1. Tìm role mốc của bot: Tạp Vụ Nha Đầu Ngốc
+    let anchor = guild.roles.cache.find(r => r.name.toLowerCase().includes(ANCHOR_ROLE_KEYWORD));
+    if (anchor && me && !me.roles.cache.has(anchor.id)) {
+      await me.roles.add(anchor).catch(() => {});
     }
-    if (botRole) {
-      const me = guild.members.me;
-      if (me) await me.roles.add(botRole).catch(() => {});
+    if (anchor) {
+      console.log(`🔗 Role mốc của bot: ${anchor.name} (vị trí ${anchor.position})`);
+    } else {
+      console.log('⚠️ Chưa thấy role mốc "Tạp Vụ Nha Đầu Ngốc", sẽ tạo role hệ thống thay thế.');
     }
 
     // Quyền nền cho member thường
@@ -242,7 +253,7 @@ async function setupRolesAndPermissions(guild) {
       PermissionFlagsBits.UseApplicationCommands
     ];
 
-    // 2. Trưởng Lão: Không Admin, Không Kick/Ban/Clear
+    // 2. Tạo/cập nhật các role (tất cả sẽ nằm dưới Tạp Vụ Nha Đầu Ngốc)
     const truongLaoRole = await ensureRole(guild, {
       keyword: 'trưởng lão',
       name: '📜 Trưởng Lão',
@@ -251,22 +262,14 @@ async function setupRolesAndPermissions(guild) {
       permissions: basePerms
     });
 
-    // 3. Hộ Pháp / Chấp Pháp: Có Kick/Ban nhưng sẽ qua duyệt của Tông Chủ
-    const hoPhapPerms = [
-      ...basePerms,
-      PermissionFlagsBits.KickMembers,
-      PermissionFlagsBits.BanMembers,
-      PermissionFlagsBits.ModerateMembers
-    ];
     const hoPhapRole = await ensureRole(guild, {
       keyword: 'hộ pháp',
       name: '🛡️ Hộ Pháp',
       color: 0x3498DB,
       hoist: true,
-      permissions: hoPhapPerms
+      permissions: [...basePerms, PermissionFlagsBits.KickMembers, PermissionFlagsBits.BanMembers, PermissionFlagsBits.ModerateMembers]
     });
 
-    // 4. Sư thúc: Dân thường, ở lâu, màu riêng không trùng Tiểu bối
     const suThucRole = await ensureRole(guild, {
       keyword: 'sư thúc',
       name: '🧙 Sư thúc',
@@ -275,7 +278,6 @@ async function setupRolesAndPermissions(guild) {
       permissions: basePerms
     });
 
-    // 5. Tiểu bối: Tân thủ màu xám nhạt #95A5A6
     const tieuBoiRole = await ensureRole(guild, {
       keyword: 'tiểu bối',
       name: 'Tiểu bối',
@@ -284,40 +286,62 @@ async function setupRolesAndPermissions(guild) {
       permissions: basePerms
     });
 
-    // ====== SẮP XẾP THỨ TỰ ROLE (trừ Tông Chủ) ======
-    try {
-      const anchor = guild.roles.cache.find(r => r.name.toLowerCase().includes(ANCHOR_ROLE_KEYWORD));
+    const jobRoles = [];
+    for (const [kw, nm] of [
+      ['bá khí vệ', 'Bá Khí Vệ'],
+      ['đan sư', 'Đan Sư'],
+      ['kiếm tu', 'Kiếm Tu'],
+      ['phù tu', 'Phù Tu'],
+      ['linh sủng sư', 'Linh Sủng Sư']
+    ]) {
+      const r = await ensureRole(guild, {
+        keyword: kw,
+        name: nm,
+        color: 0x7F8C8D,
+        hoist: false,
+        permissions: basePerms
+      });
+      if (r) jobRoles.push(r);
+    }
+
+    // 3. Sắp xếp thứ tự role nằm dưới role mốc Tạp Vụ Nha Đầu Ngốc
+    await guild.roles.fetch().catch(() => {});
+    const freshAnchor = guild.roles.cache.find(r => r.name.toLowerCase().includes(ANCHOR_ROLE_KEYWORD));
+    const order = [truongLaoRole, hoPhapRole, suThucRole, tieuBoiRole, ...jobRoles].filter(Boolean);
+
+    if (freshAnchor && order.length) {
+      let pos = freshAnchor.position - 1;
+      if (pos < 1) pos = 1;
+
       const positions = [];
+      // Đảm bảo không vượt quá freshAnchor.position - 1
+      const maxPos = Math.max(1, freshAnchor.position - 1);
+      let current = maxPos;
 
-      if (botRole) positions.push({ role: botRole.id, position: Math.max(1, guild.roles.cache.size - 2) });
-      if (truongLaoRole) positions.push({ role: truongLaoRole.id, position: Math.max(1, (botRole?.position || 10) - 1) });
-      if (hoPhapRole) positions.push({ role: hoPhapRole.id, position: Math.max(1, (truongLaoRole?.position || 9) - 1) });
-      if (suThucRole) positions.push({ role: suThucRole.id, position: Math.max(1, (hoPhapRole?.position || 8) - 1) });
-      if (anchor) positions.push({ role: anchor.id, position: 2 });
-      if (tieuBoiRole) positions.push({ role: tieuBoiRole.id, position: 1 });
-
-      if (positions.length) {
-        await guild.roles.setPositions(positions).catch(err => console.log('⚠️ Lỗi sắp xếp role:', err.message));
+      for (const r of order) {
+        positions.push({ role: r.id, position: Math.max(1, current) });
+        current = Math.max(1, current - 1);
       }
-    } catch (e) { console.log('⚠️ Lỗi setPositions:', e.message); }
 
-    // ====== PHÂN QUYỀN KHU TRƯỞNG LÃO ĐƯỜNG ======
+      await guild.roles.setPositions(positions).catch(err => {
+        console.log('⚠️ Lỗi sắp xếp role:', err.message);
+      });
+    }
+
+    // 4. Phân quyền khu TRƯỞNG LÃO ĐƯỜNG
     const tlCategory = guild.channels.cache.find(c =>
       c.type === ChannelType.GuildCategory && c.name.toUpperCase().includes('TRƯỞNG LÃO')
     );
 
     if (tlCategory) {
-      // Ẩn cả danh mục với @everyone và role thấp
       await tlCategory.permissionOverwrites.edit(everyone, { ViewChannel: false }).catch(() => {});
-      if (tieuBoiRole) await tlCategory.permissionOverwrites.edit(tieuBoiRole, { ViewChannel: false }).catch(() => {});
-      if (suThucRole) await tlCategory.permissionOverwrites.edit(suThucRole, { ViewChannel: false }).catch(() => {});
-
-      // Trưởng Lão và Hộ Pháp: ẩn toàn bộ danh mục mặc định, chỉ mở từng kênh cụ thể
+      for (const r of [tieuBoiRole, suThucRole, ...jobRoles].filter(Boolean)) {
+        await tlCategory.permissionOverwrites.edit(r, { ViewChannel: false }).catch(() => {});
+      }
       for (const r of [truongLaoRole, hoPhapRole].filter(Boolean)) {
         await tlCategory.permissionOverwrites.edit(r, { ViewChannel: false }).catch(() => {});
       }
 
-      // Đảm bảo có voice Mật-Thất trong Trưởng Lão Đường
       let matThatVoice = guild.channels.cache.find(c =>
         c.type === ChannelType.GuildVoice && c.parentId === tlCategory.id &&
         (c.name.toLowerCase().includes('mật-thất') || c.name.toLowerCase().includes('mat-that'))
@@ -332,8 +356,6 @@ async function setupRolesAndPermissions(guild) {
 
       for (const ch of tlCategory.children.cache.values()) {
         const lower = ch.name.toLowerCase();
-
-        // Kênh nghị sự & voice mật thất: cho Trưởng Lão + Hộ Pháp thấy
         if (lower.includes('nghị-sự') || lower.includes('nghi-su') || ch.id === matThatVoice?.id) {
           for (const r of [truongLaoRole, hoPhapRole].filter(Boolean)) {
             if (ch.type === ChannelType.GuildText) {
@@ -353,7 +375,6 @@ async function setupRolesAndPermissions(guild) {
             }
           }
         } else {
-          // Các kênh khác (nhật ký, hồ sơ, thử nghiệm, bộ nhớ): ẩn với Trưởng Lão + Hộ Pháp
           for (const r of [truongLaoRole, hoPhapRole].filter(Boolean)) {
             await ch.permissionOverwrites.edit(r, { ViewChannel: false }).catch(() => {});
           }
@@ -369,14 +390,13 @@ async function setupRolesAndPermissions(guild) {
   }
 }
 
-// ====== LẤY KÊNH NGHỊ SỰ ĐỂ GỬI DUYỆT ======
+// ====== NGHỊ SỰ ======
 function getNghiSuChannel(guild) {
   return guild.channels.cache.find(c =>
     c.type === ChannelType.GuildText && (c.name.toLowerCase().includes('nghị-sự') || c.name.toLowerCase().includes('nghi-su'))
   );
 }
 
-// ====== GỬI YÊU CẦU DUYỆT KICK/BAN TỪ HỘ PHÁP ======
 async function createModApprovalRequest(guild, { type, executor, targetUser, reason }) {
   const ch = getNghiSuChannel(guild) || getLogChannel(guild);
   if (!ch) return;
@@ -611,10 +631,9 @@ client.on('guildMemberAdd', async (member) => {
   } catch (e) { console.error('Lỗi guildMemberAdd:', e); }
 });
 
-// ====== TẠM BIỆT + BẮT KICK NATIVE CỦA HỘ PHÁP ======
+// ====== TẠM BIỆT + BẮT KICK NATIVE ======
 client.on('guildMemberRemove', async (member) => {
   try {
-    // Kiểm tra xem có phải bị kick bởi Hộ Pháp không
     const kickRes = await findAuditExecutor(member.guild, AuditLogEvent.MemberKick, member.id);
     if (kickRes) {
       const exec = kickRes.executor;
@@ -627,10 +646,7 @@ client.on('guildMemberRemove', async (member) => {
             .setTitle('⚖️ Hộ Pháp Vừa Kick Thành Viên — Tông Chủ Xem Xét')
             .setColor(0xE67E22)
             .setDescription(`**${exec}** đã kick **${member.user.tag}** (${member.id}).`)
-            .addFields(
-              { name: 'Lý do Audit Log', value: kickRes.entry.reason || 'Không có lý do' },
-              { name: 'Hành động', value: 'Nếu hợp lệ thì bỏ qua. Nếu lạm quyền, Tông Chủ có thể xử lý Hộ Pháp.' }
-            )
+            .addFields({ name: 'Lý do Audit Log', value: kickRes.entry.reason || 'Không có lý do' })
             .setFooter({ text: vnTimeString() });
           await ch.send({ content: `<@${member.guild.ownerId}> ⚠️ Hộ Pháp vừa tự kick người!`, embeds: [embed] }).catch(() => {});
         }
@@ -676,9 +692,7 @@ client.on('guildBanAdd', async (ban) => {
       .setTitle('⚖️ Hộ Pháp Vừa Ban Thành Viên — Tông Chủ Quyết Định')
       .setColor(0xE74C3C)
       .setDescription(`**${exec}** đã ban **${ban.user.tag}** (${ban.user.id}).`)
-      .addFields(
-        { name: 'Lý do Audit Log', value: res.entry.reason || 'Không có lý do' }
-      )
+      .addFields({ name: 'Lý do Audit Log', value: res.entry.reason || 'Không có lý do' })
       .setFooter({ text: vnTimeString() });
 
     const row = new ActionRowBuilder().addComponents(
@@ -724,7 +738,7 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
   } catch (err) { console.error('❌ LỖI TEMP VOICE:', err); }
 });
 
-// ====== AUDIT LOG: KÊNH & ROLE ======
+// ====== AUDIT LOG ======
 client.on('channelCreate', async (channel) => {
   if (!channel.guild) return;
   const res = await findAuditExecutor(channel.guild, AuditLogEvent.ChannelCreate, channel.id);
@@ -986,11 +1000,9 @@ client.on('messageCreate', async (message) => {
 
 // ====== XỬ LÝ LỆNH & NÚT DUYỆT ======
 client.on('interactionCreate', async (interaction) => {
-  // --- Nút bấm ---
   if (interaction.isButton()) {
     const id = interaction.customId;
 
-    // Duyệt Kick/Ban từ bot
     if (id.startsWith('modapprove_') || id.startsWith('modreject_')) {
       if (!isTongChuMember(interaction.member)) {
         return interaction.reply({ content: '🩸 Chỉ **Tông Chủ** mới được phê duyệt!', ephemeral: true });
@@ -1007,11 +1019,6 @@ client.on('interactionCreate', async (interaction) => {
         }
         pendingModActions.delete(reqId);
         await interaction.update({ content: `✅ Tông Chủ đã duyệt ${req.type === 'kick' ? 'KICK' : 'BAN'} <@${req.targetId}>.`, components: [] });
-        await sendAuditLog(interaction.guild, {
-          title: `⚔️ Tông Chủ Duyệt ${req.type.toUpperCase()}`,
-          description: `<@${interaction.user.id}> đã duyệt ${req.type} <@${req.targetId}> (đề xuất bởi <@${req.executorId}>).`,
-          color: 0xE74C3C, executorId: interaction.user.id
-        });
       } else {
         pendingModActions.delete(reqId);
         await interaction.update({ content: `❌ Tông Chủ đã bác bỏ đề xuất của <@${req.executorId}>.`, components: [] });
@@ -1019,7 +1026,6 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    // Giữ / Hoàn tác Ban native
     if (id.startsWith('keepban_') || id.startsWith('undoBan_')) {
       if (!isTongChuMember(interaction.member)) {
         return interaction.reply({ content: '🩸 Chỉ **Tông Chủ** mới được quyết định!', ephemeral: true });
@@ -1034,7 +1040,6 @@ client.on('interactionCreate', async (interaction) => {
       return;
     }
 
-    // Nút nhận role
     if (id.startsWith('role_')) {
       const roleId = id.replace('role_', '');
       const role = interaction.guild.roles.cache.get(roleId);
@@ -1081,7 +1086,7 @@ client.on('interactionCreate', async (interaction) => {
       .addFields(
         { name: 'Chat AI', value: 'Tag `@Hệ Thống Bá Khí` trong `#🤖｜bá-khí-các`.' },
         { name: 'Duyệt kỷ luật', value: 'Hộ Pháp `/kick` `/ban` sẽ gửi yêu cầu vào `#🧠｜nghị-sự` để Tông Chủ duyệt.' },
-        { name: 'Lệnh chính', value: '`/help` `/ping` `/serverinfo` `/userinfo` `/homnay` `/poll` `/botmemory` `/caidat-vaitro` `/setuprole` `/setupstats` `/clear` (Tông Chủ) `/kick` `/ban` `/timeout` `/slowmode` `/say`' }
+        { name: 'Thiết lập role', value: 'Admin dùng `/caidat-vaitro` để tạo/cập nhật toàn bộ role & quyền.' }
       );
     return interaction.reply({ embeds: [embed] });
   }
@@ -1158,7 +1163,6 @@ client.on('interactionCreate', async (interaction) => {
     return interaction.reply({ content: `🧹 Tông Chủ đại nhân đã dọn ${n} tin nhắn!`, ephemeral: true });
   }
 
-  // ====== KICK (Hộ Pháp cần duyệt) ======
   if (cmd === 'kick') {
     const user = interaction.options.getUser('user');
     const lydo = interaction.options.getString('lydo') || 'Không có lý do';
@@ -1177,7 +1181,6 @@ client.on('interactionCreate', async (interaction) => {
     return interaction.reply(`⚔️ Đã kick **${user.tag}** | Lý do: ${lydo}`);
   }
 
-  // ====== BAN (Hộ Pháp cần duyệt) ======
   if (cmd === 'ban') {
     const user = interaction.options.getUser('user');
     const lydo = interaction.options.getString('lydo') || 'Không có lý do';
