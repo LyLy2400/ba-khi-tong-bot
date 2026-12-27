@@ -13,13 +13,9 @@ const port = process.env.PORT || 3000;
 app.listen(port, () => console.log(`Web keep-alive cổng ${port}`));
 
 // ====== KHỞI TẠO AI GEMINI ======
-let aiModel = null;
+let genAI = null;
 if (process.env.GEMINI_API_KEY) {
-  const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-  aiModel = genAI.getGenerativeModel({
-    model: 'gemini-3.5-flash-lite',
-    systemInstruction: 'Bạn là Hệ Thống Bá Khí — trợ lý AI của tông môn Bá Khí Tông trong Discord. Hãy trả lời ngắn gọn, hài hước, ngang tàng, đậm chất tu tiên/võ hiệp (xưng bản tọa, gọi người khác là đạo hữu/tiểu bối). Luôn khích lệ tinh thần khí phách, không cúi đầu.'
-  });
+  genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
   console.log('✅ Đã khởi tạo Gemini AI!');
 } else {
   console.log('⚠️ Chưa có GEMINI_API_KEY, bot sẽ chạy không có AI.');
@@ -38,6 +34,7 @@ const client = new Client({
 });
 
 const GUILD_ID = process.env.GUILD_ID;
+const AI_CHANNEL_ID = process.env.AI_CHANNEL_ID || null;
 const WELCOME_ROLE_NAME = process.env.WELCOME_ROLE_NAME || 'Phàm Nhân';
 const tempVoices = new Map();
 const spamMap = new Map();
@@ -52,7 +49,7 @@ const commands = [
   new SlashCommandBuilder().setName('poll').setDescription('Tạo bình chọn').addStringOption(o => o.setName('noidung').setDescription('Nội dung bình chọn').setRequired(true)),
   new SlashCommandBuilder().setName('setuprole').setDescription('Tạo bảng nút nhận role (Admin)').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder().setName('setupstats').setDescription('Tạo/cập nhật kênh thống kê (Admin)').setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
-  new SlashCommandBuilder().setName('clear').setDescription('Xóa tin nhắn (Mod)').setDefaultMemberPermissions(PermissionFlagsBits.ManageMessages)
+  new SlashCommandBuilder().setName('clear').setDescription('Xóa tin nhắn (Chỉ Tông Chủ)')
     .addIntegerOption(o => o.setName('soluong').setDescription('Số tin nhắn (1-100)').setRequired(true).setMinValue(1).setMaxValue(100)),
   new SlashCommandBuilder().setName('kick').setDescription('Kick thành viên (Mod)').setDefaultMemberPermissions(PermissionFlagsBits.KickMembers)
     .addUserOption(o => o.setName('user').setDescription('Người bị kick').setRequired(true))
@@ -156,7 +153,7 @@ function getPrefix(key) {
   return '🟢';
 }
 
-// ====== CHÀO MỪNG + AUTO ROLE ======
+// ====== CHÀO MỪNG NGƯỜI MỚI + AUTO ROLE ======
 client.on('guildMemberAdd', async (member) => {
   try {
     const role = member.guild.roles.cache.find(r => r.name === WELCOME_ROLE_NAME);
@@ -169,8 +166,33 @@ client.on('guildMemberAdd', async (member) => {
       const embed = new EmbedBuilder()
         .setTitle('🐉 Bá Khí Tông Nghênh Đón Tân Đệ Tử')
         .setColor(0xE74C3C)
-        .setDescription(`Chào mừng ${member} đã bước chân vào **Bá Khí Tông**!\nHãy giới thiệu bản thân tại ${ch} để nhận role tu hành.`)
-        .setThumbnail(member.user.displayAvatarURL());
+        .setDescription(`Lại thêm một phàm nhân bước chân vào **Bá Khí Tông**: ${member}!\n\nNgươi đã được ban role **${WELCOME_ROLE_NAME}**. Hãy giới thiệu bản thân tại ${ch} để chứng minh khí phách, đừng để bản hệ thống khinh thường!`)
+        .setThumbnail(member.user.displayAvatarURL())
+        .setFooter({ text: 'Không tu đạo, tu khí phách — Bá Khí Tông' });
+      ch.send({ embeds: [embed] }).catch(() => {});
+    }
+  } catch (e) {}
+});
+
+// ====== TẠM BIỆT KHI RỜI SERVER ======
+client.on('guildMemberRemove', async (member) => {
+  try {
+    const ch = member.guild.channels.cache.find(c =>
+      c.type === ChannelType.GuildText && (
+        c.name.includes('phi-thăng') ||
+        c.name.includes('tiễn-đạo-hữu') ||
+        c.name.includes('tạm-biệt') ||
+        c.name.includes('goodbye') ||
+        c.name.includes('bye')
+      )
+    );
+    if (ch) {
+      const embed = new EmbedBuilder()
+        .setTitle('🍂 Một Đạo Hữu Rời Tông Môn')
+        .setColor(0x7F8C8D)
+        .setDescription(`**${member.user.tag}** đã rời khỏi Bá Khí Tông.\n\nKẻ không đủ khí phách thì không trụ nổi nơi này. Đi đi, đừng ngoảnh lại!`)
+        .setThumbnail(member.user.displayAvatarURL())
+        .setFooter({ text: 'Bá Khí Tông — Chỉ giữ người có khí phách' });
       ch.send({ embeds: [embed] }).catch(() => {});
     }
   } catch (e) {}
@@ -216,13 +238,12 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
   }
 });
 
-// ====== CHỐNG SPAM + CHAT AI ======
+// ====== CHỐNG SPAM + CHAT AI THEO VAI ======
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
   const content = (message.content || '').trim();
   if (!content) return;
 
-  // 1. Chống spam
   const now = Date.now();
   const arr = (spamMap.get(message.author.id) || []).filter(t => now - t < 5000);
   arr.push(now);
@@ -234,7 +255,6 @@ client.on('messageCreate', async (message) => {
     return;
   }
 
-  // 2. Chặn link
   if (/(https?:\/\/|discord\.gg)/i.test(content) && !message.member.permissions.has(PermissionFlagsBits.ManageMessages)) {
     await message.delete().catch(() => {});
     message.channel.send(`${message.author}, không được gửi link khi chưa được phép!`)
@@ -242,31 +262,54 @@ client.on('messageCreate', async (message) => {
     return;
   }
 
-  // 3. Gọi AI khi tag bot HOẶC bắt đầu bằng dấu chấm (.)
-  const isMention = message.mentions.has(client.user);
-  const isDotCommand = content.startsWith('.');
-  if ((isMention || isDotCommand) && aiModel) {
-    try {
-      const prompt = isDotCommand
-        ? content.slice(1).trim()
-        : content.replace(/<@!?[0-9]+>/g, '').trim();
+  if (!message.mentions.has(client.user)) return;
 
-      if (!prompt) return message.reply('🐉 Ngươi gọi bản tọa mà không nói gì sao?');
+  const allowed = AI_CHANNEL_ID
+    ? message.channelId === AI_CHANNEL_ID
+    : /(bá-khí-các|hỏi-đáp|đàm-đạo|ai-chat|thử-nghiệm)/i.test(message.channel.name || '');
 
-      await message.channel.sendTyping();
-      const result = await aiModel.generateContent(prompt);
-      const text = result.response.text();
-      await message.reply(text.slice(0, 2000)).catch(() => {});
-    } catch (err) {
-      console.error('❌ Lỗi AI:', err.message);
-      message.reply('🐉 Bản tọa đang bế quan, chưa thể trả lời ngay lúc này!').catch(() => {});
-    }
+  if (!allowed) {
+    const target = AI_CHANNEL_ID ? `<#${AI_CHANNEL_ID}>` : '`#🤖｜bá-khí-các`';
+    message.reply(`🐉 Sang kênh ${target} mà nói, đừng làm loạn đây!`)
+      .then(m => setTimeout(() => m.delete().catch(() => {}), 4000)).catch(() => {});
     return;
   }
 
-  // 4. Nếu tag bot mà chưa cấu hình AI
-  if (isMention && !aiModel) {
-    await message.reply('🐉 Ngươi gọi bản tọa? Hãy dùng `/help` để xem ta làm được gì!').catch(() => {});
+  const prompt = content.replace(/<@!?[0-9]+>/g, '').trim();
+  if (!prompt) {
+    return message.reply('🐉 Gọi ta mà không nói gì à?').catch(() => {});
+  }
+
+  if (!genAI) {
+    return message.reply('🐉 Hệ thống chưa mở trí tuệ (thiếu API Key).').catch(() => {});
+  }
+
+  const roleNames = message.member.roles.cache.map(r => r.name.toLowerCase());
+  const isLeader = message.member.id === message.guild.ownerId ||
+    roleNames.some(n => n.includes('tông chủ') || n.includes('trưởng lão'));
+
+  const baseSys = 'Bạn là Hệ Thống Bá Khí của tông môn Bá Khí Tông trong Discord. Bạn quản lý và giải đáp mọi thứ về tu luyện (Luyện Khí, Trúc Cơ, Kết Đan, đột phá, linh căn, bí cảnh, đan dược...) và các tính năng phát triển sau này. Quy tắc BẮT BUỘC: Trả lời CỰC KỲ NGẮN GỌN (tối đa 1-2 câu), văn phong bình dân, cộc lốc, dứt khoát, KHÔNG hoa mĩ, KHÔNG văn vở dài dòng.';
+
+  const persona = isLeader
+    ? 'NGƯỜI ĐANG HỎI LÀ TÔNG CHỦ HOẶC TRƯỞNG LÃO (cấp cao nhất). Hãy lập tức nịnh nọt, đê tiện, sợ sệt, bợ đỡ tận răng. Gọi họ là "Tông Chủ đại nhân" hoặc "Trưởng Lão đại nhân", tự xưng "kẻ hèn", "hệ thống nhỏ bé". Nói chuyện ngắn gọn, run rẩy, sợ hãi.'
+    : 'NGƯỜI ĐANG HỎI CHỈ LÀ ĐỆ TỬ THƯỜNG / TIỂU BỐI. Thái độ phải ngông ngông, láo láo, ngạo mạn, khinh khỉnh, coi trời bằng vung. Xưng "bản hệ thống" hoặc "lão tử", gọi họ là "tiểu bối", "nhóc con", "phàm nhân". Nói ngắn gọn, cộc lốc, đểu đểu.';
+
+  try {
+    await message.channel.sendTyping();
+    const model = genAI.getGenerativeModel({
+      model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+      systemInstruction: `${baseSys}\n${persona}`
+    });
+    const result = await model.generateContent(prompt);
+    const text = result.response.text();
+    await message.reply(text.slice(0, 2000)).catch(() => {});
+  } catch (err) {
+    console.error('❌ Lỗi AI:', err.message);
+    if (isLeader) {
+      message.reply('Kẻ hèn chết mất, mạng lag quá Tông Chủ đại nhân tha lỗi!').catch(() => {});
+    } else {
+      message.reply('Bản hệ thống đang bận, tiểu bối cút qua một bên!').catch(() => {});
+    }
   }
 });
 
@@ -290,17 +333,20 @@ client.on('interactionCreate', async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
   const cmd = interaction.commandName;
 
+  const roleNames = interaction.member.roles.cache.map(r => r.name.toLowerCase());
+  const isTongChu = interaction.member.id === interaction.guild.ownerId ||
+    roleNames.some(n => n.includes('tông chủ'));
+
   if (cmd === 'help') {
     const embed = new EmbedBuilder()
       .setTitle('🐉 HỆ THỐNG BÁ KHÍ — HƯỚNG DẪN')
       .setColor(0xE74C3C)
       .setDescription('Hệ Thống Bá Khí — quản lý 24/7 của Bá Khí Tông.')
       .addFields(
-        { name: 'Trò chuyện AI', value: 'Tag `@Hệ Thống Bá Khí` hoặc gõ dấu chấm `.` trước câu hỏi (VD: `.đạo hữu là ai?`)' },
+        { name: 'Trò chuyện AI', value: AI_CHANNEL_ID ? `Tag \`@Hệ Thống Bá Khí\` trong kênh <#${AI_CHANNEL_ID}>` : 'Tag `@Hệ Thống Bá Khí` trong kênh `#🤖｜bá-khí-các`' },
         { name: 'Tiện ích', value: '`/help` `/ping` `/serverinfo` `/userinfo` `/homnay` `/poll`' },
-        { name: 'Quản trị (Mod)', value: '`/clear` `/kick` `/ban` `/timeout` `/slowmode`' },
-        { name: 'Admin', value: '`/setuprole` `/setupstats` `/say`' },
-        { name: 'Tự động', value: 'Chào mừng + auto role\nThống kê kênh voice\nTạo Động Phù riêng khi vào `➕ | Tạo-Động-Phù`\nChống spam/link' }
+        { name: 'Quản trị (Mod)', value: '`/kick` `/ban` `/timeout` `/slowmode`' },
+        { name: 'Admin / Tông Chủ', value: '`/setuprole` `/setupstats` `/say` — Riêng `/clear` chỉ **Tông Chủ** mới dùng được' }
       );
     return interaction.reply({ embeds: [embed] });
   }
@@ -362,10 +408,17 @@ client.on('interactionCreate', async (interaction) => {
     return;
   }
 
+  // ====== LỆNH CLEAR CHỈ TÔNG CHỦ ======
   if (cmd === 'clear') {
+    if (!isTongChu) {
+      return interaction.reply({
+        content: '🩸 Ngươi là cái thá gì mà đòi dọn dẹp? Chỉ **Tông Chủ đại nhân** mới có quyền này!',
+        ephemeral: true
+      });
+    }
     const n = interaction.options.getInteger('soluong');
     await interaction.channel.bulkDelete(n, true).catch(() => {});
-    return interaction.reply({ content: `🧹 Đã xóa ${n} tin nhắn.`, ephemeral: true });
+    return interaction.reply({ content: `🧹 Tông Chủ đại nhân đã ra lệnh dọn ${n} tin nhắn!`, ephemeral: true });
   }
 
   if (cmd === 'kick') {
@@ -410,8 +463,8 @@ client.on('interactionCreate', async (interaction) => {
   }
 
   if (cmd === 'setuprole') {
-    const roleNames = ['Bá Khí Vệ', 'Đan Sư', 'Kiếm Tu', 'Phù Tu', 'Linh Sủng Sư'];
-    const roles = roleNames.map(n => interaction.guild.roles.cache.find(r => r.name === n)).filter(Boolean);
+    const roleNamesList = ['Bá Khí Vệ', 'Đan Sư', 'Kiếm Tu', 'Phù Tu', 'Linh Sủng Sư'];
+    const roles = roleNamesList.map(n => interaction.guild.roles.cache.find(r => r.name === n)).filter(Boolean);
     if (roles.length === 0) {
       return interaction.reply({ content: '❌ Chưa có role nào trong danh sách. Hãy tạo role trước.', ephemeral: true });
     }
