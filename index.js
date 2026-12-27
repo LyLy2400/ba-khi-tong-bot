@@ -163,15 +163,17 @@ client.on('guildMemberAdd', async (member) => {
   } catch (e) {}
 });
 
-// ====== TEMP VOICE ======
+// ====== TEMP VOICE (ĐỘNG PHÙ) ======
 client.on('voiceStateUpdate', async (oldState, newState) => {
   const guild = newState.guild;
 
-  if (newState.channel && newState.channel.name.includes('Tạo-Phòng')) {
+  if (newState.channel && (newState.channel.name.includes('Tạo-Động-Phù') || newState.channel.name.includes('Tạo-Phòng'))) {
     const member = newState.member;
     const parent = newState.channel.parent;
+
+    // Nếu user vừa vào kênh mồi thì tạo phòng mới
     const room = await guild.channels.create({
-      name: `🔊｜Phòng của ${member.user.username}`,
+      name: `🔊｜Động Phù của ${member.user.username}`,
       type: ChannelType.GuildVoice,
       parent: parent?.id,
       permissionOverwrites: [
@@ -183,6 +185,7 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
     tempVoices.set(room.id, member.id);
   }
 
+  // Phòng tạm trống người thì tự xóa
   if (oldState.channel && tempVoices.has(oldState.channel.id)) {
     const ch = oldState.channel;
     if (ch.members.size === 0) {
