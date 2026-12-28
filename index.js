@@ -597,7 +597,7 @@ client.once('ready', async () => {
       const guild = await client.guilds.fetch(GUILD_ID);
       await guild.commands.set(commands);
       console.log('✅ Đã đăng ký lệnh tại server!');
-      await setupRolesAndPermissions(guild);
+      // await setupRolesAndPermissions(guild);
       await loadMemory(guild);
     } else {
       await client.application.commands.set(commands);
