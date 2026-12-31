@@ -17,6 +17,7 @@ const MAX_AUTO = 3;
 const LOCK_MS = 10 * 60 * 1000;
 const RAID_WIN = 30 * 1000;
 const RAID_MS = 10 * 60 * 1000;
+const RAID_THRESHOLD = 10; // tăng lên 10 để tránh bật nhầm khi test
 const ANOM_WIN = 10 * 1000;
 
 const ALLOWED_BOTS = (process.env.ALLOWED_BOTS || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -63,8 +64,8 @@ function findText(g, re) {
 }
 
 const chExile = g => findText(g, /trục[- ]?xuất|truc[- ]?xuat/i);
-const chWelcome = g => findText(g, /bái[- ]?sư|bai[- ]?su|chào[- ]?mừng|welcome/i);
-const chFarewell = g => findText(g, /phi[- ]?thăng|phi[- ]?thang|tạm[- ]?biệt|goodbye/i);
+const chWelcome = g => findText(g, /bái[- ]?sư|bai[- ]?su|chào[- ]?mừng|welcome|nhập[- ]?môn|nhap[- ]?mon/i);
+const chFarewell = g => findText(g, /phi[- ]?thăng|phi[- ]?thang|tạm[- ]?biệt|goodbye|tiễn/i);
 const chBanTra = g => findText(g, /bàn[- ]?trà|ban[- ]?tra/i);
 const chNgoaiDao = g => findText(g, /ngoại[- ]?đạo|ngoai[- ]?dao/i);
 const chLog = g => findText(g, /nhật[- ]?kí|nhật[- ]?ký|nhat[- ]?ky|audit[- ]?log/i);
@@ -96,7 +97,7 @@ function canAssign(g, role) {
   const me = g.members.me;
   if (!me) return { ok: false, reason: 'Bot không ở server.' };
   if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) {
-    return { ok: false, reason: 'Bot thiếu quyền Quản lý vai trò (Manage Roles) ở cấp server.' };
+    return { ok: false, reason: 'Bot thiếu quyền Quản lý vai trò (Manage Roles).' };
   }
   if (role.position >= me.roles.highest.position) {
     return { ok: false, reason: `Role ${role.name} nằm ngang hoặc trên role cao nhất của bot.` };
@@ -286,7 +287,7 @@ async function ensureBotPerms(g) {
 
     if (!me.permissions.has(PermissionFlagsBits.ViewAuditLog)) console.warn('⚠️ Bot thiếu quyền Xem nhật ký kiểm tra.');
     if (!me.permissions.has(PermissionFlagsBits.ManageChannels)) console.warn('⚠️ Bot thiếu quyền Quản lý kênh.');
-    if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) console.warn('⚠️ Bot thiếu quyền Quản lý vai trò (Manage Roles) — sẽ không cấp được role Tiểu bối!');
+    if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) console.warn('⚠️ Bot thiếu quyền Quản lý vai trò.');
   } catch (e) { console.error('ensureBotPerms:', e.message); }
 }
 
@@ -430,6 +431,8 @@ const commands = [
     .addIntegerOption(o => o.setName('soluong').setDescription('1-100').setRequired(true).setMinValue(1).setMaxValue(100)),
   new SlashCommandBuilder().setName('them-bot').setDescription('Thêm bot vào danh sách tin tưởng tạm thời (Tông Chủ)')
     .addUserOption(o => o.setName('bot').setDescription('Bot muốn tin tưởng').setRequired(true)),
+  new SlashCommandBuilder().setName('tat-raid').setDescription('Tắt Raid Mode khẩn cấp (Tông Chủ)'),
+  new SlashCommandBuilder().setName('debug-an-ninh').setDescription('Kiểm tra kênh/role/quyền và trạng thái Raid (Tông Chủ)'),
 ].map(c => c.toJSON());
 
 // ====== READY ======
@@ -468,6 +471,7 @@ client.on('guildMemberAdd', async (member) => {
   try {
     const g = member.guild;
     const now = Date.now();
+    console.log(`➕ Member join: ${member.user.tag} (${member.id})`);
 
     if (member.user.bot) {
       if (member.id === client.user.id) return;
@@ -477,7 +481,7 @@ client.on('guildMemberAdd', async (member) => {
       if (!res) { await new Promise(r => setTimeout(r, 3000)); res = await findExec(g, AuditLogEvent.BotAdd, member.id, 15000, true); }
 
       if (!res || !res.executor) {
-        await sendExile(g, { target: member.user, reason: 'Bot lạ vào server nhưng không xác định được người thêm. KHÔNG tự kick để tránh đá nhầm bot nhạc.', action: 'CẢNH BÁO BOT LẠ - CHỜ TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+        await sendExile(g, { target: member.user, reason: 'Bot lạ vào server nhưng không xác định được người thêm. KHÔNG tự kick.', action: 'CẢNH BÁO BOT LẠ - CHỜ TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
         return;
       }
       if (isTongChu(res.executor)) { trustedBots.add(member.id); return; }
@@ -487,24 +491,39 @@ client.on('guildMemberAdd', async (member) => {
       return;
     }
 
+    // Raid mode check (chỉ kick tài khoản mới dưới 7 ngày)
     if (now < raidUntil && member.user.createdTimestamp > now - 7 * 86400000) {
       await member.kick('Đang trong Raid Mode (tài khoản mới)').catch(() => {});
+      await sendExile(g, {
+        target: member.user,
+        reason: 'Bị kick tự động do Raid Mode đang bật (tài khoản mới dưới 7 ngày)',
+        action: 'KICK (RAID MODE)',
+        actorTag: 'Hệ Thống Giám Sát',
+        protectedCase: true
+      });
       return;
     }
+
     raidJoins = raidJoins.filter(t => now - t < RAID_WIN);
     raidJoins.push(now);
-    if (raidJoins.length >= 5 && now > raidUntil) {
+    if (raidJoins.length >= RAID_THRESHOLD && now > raidUntil) {
       raidUntil = now + RAID_MS;
       raidJoins = [];
-      await sendExile(g, { target: null, reason: '>=5 tài khoản vào liên tiếp trong 30 giây. Bật Raid Mode 10 phút!', action: 'CẢNH BÁO RAID JOIN', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+      await sendExile(g, {
+        target: null,
+        reason: `>=${RAID_THRESHOLD} tài khoản vào liên tiếp trong 30 giây. Bật Raid Mode ${RAID_MS / 60000} phút!`,
+        action: 'CẢNH BÁO RAID JOIN',
+        actorTag: 'Hệ Thống Giám Sát',
+        protectedCase: true
+      });
     }
 
-    // ====== AUTO ROLE TIỂU BỐI (SỬA LỖI) ======
+    // Cấp role Tiểu bối
     await g.roles.fetch().catch(() => {});
     const role = g.roles.cache.find(r => /tiểu bối|tieu boi/i.test(r.name));
     let assigned = false;
     if (!role) {
-      console.log('⚠️ Không tìm thấy role Tiểu bối trong server!');
+      console.log('⚠️ Không tìm thấy role Tiểu bối!');
     } else {
       const check = canAssign(g, role);
       if (check.ok) {
@@ -513,16 +532,17 @@ client.on('guildMemberAdd', async (member) => {
           assigned = true;
           console.log(`✅ Đã cấp role ${role.name} cho ${member.user.tag}`);
         } catch (err) {
-          console.error(`❌ Lỗi cấp role ${role.name} cho ${member.user.tag}:`, err.message);
+          console.error(`❌ Lỗi cấp role ${role.name}:`, err.message);
         }
       } else {
         console.log(`⚠️ Không cấp được role ${role.name}: ${check.reason}`);
       }
     }
 
+    // Gửi chào mừng
     const wCh = chWelcome(g) || chBanTra(g);
     if (wCh) {
-      const roleText = assigned && role ? `**${role.name}**` : 'chưa được cấp role (báo Trưởng Lão kiểm tra quyền/thứ tự role)';
+      const roleText = assigned && role ? `**${role.name}**` : 'chưa được cấp role';
       const bt = chBanTra(g);
       const intro = bt ? `<#${bt.id}>` : 'kênh bàn trà';
       const embed = new EmbedBuilder()
@@ -531,6 +551,8 @@ client.on('guildMemberAdd', async (member) => {
         .setThumbnail(member.user.displayAvatarURL())
         .setFooter({ text: 'Không tu đạo, tu khí phách — Bá Khí Tông' });
       await wCh.send({ embeds: [embed] }).catch(() => {});
+    } else {
+      console.log('⚠️ Không tìm thấy kênh chào mừng hoặc bàn trà!');
     }
   } catch (e) { console.error('guildMemberAdd:', e); }
 });
@@ -567,11 +589,13 @@ client.on('guildMemberRemove', async (member) => {
         .setThumbnail(member.user.displayAvatarURL())
         .setFooter({ text: 'Bá Khí Tông — Chỉ giữ người có khí phách' });
       await fCh.send({ embeds: [embed] }).catch(() => {});
+    } else {
+      console.log('⚠️ Không tìm thấy kênh phi-thăng-đường!');
     }
-  } catch {}
+  } catch (e) { console.error('guildMemberRemove:', e); }
 });
 
-// ====== TIN NHẮN: NGOẠI ĐẠO + LINK + SPAM TỐC ĐỘ + SPAM LẶP ======
+// ====== TIN NHẮN ======
 client.on('messageCreate', async (message) => {
   if (!message.guild || message.author.bot) return;
   const member = message.member;
@@ -902,7 +926,7 @@ client.on('interactionCreate', async (interaction) => {
         { name: 'Phòng thủ', value: 'Chống spam tốc độ/lặp, ngoại đạo, nuke kênh/role/quyền, webhook lạ.' },
         { name: 'Động Phù', value: 'Vào kênh có chữ `Tạo-Động-Phù` để bot tạo phòng voice riêng.' },
         { name: 'Thống kê', value: 'Tự cập nhật `📅 ngày`, `👥 Tổng Đệ Tử`, `🟢 Online/Offline/Treo` mỗi 10 phút. Có thể ép bằng `/setupstats`.' },
-        { name: 'Lệnh', value: '`/help` `/ping` `/serverinfo` `/userinfo` `/homnay` `/setupstats` `/xem-mau` `/say` `/clear` `/them-bot`' }
+        { name: 'Gỡ rối', value: '`/tat-raid` tắt Raid Mode khẩn cấp; `/debug-an-ninh` kiểm tra kênh/role/quyền.' }
       );
     return interaction.reply({ embeds: [embed], ephemeral: true });
   }
@@ -990,7 +1014,37 @@ client.on('interactionCreate', async (interaction) => {
     const botUser = interaction.options.getUser('bot');
     if (!botUser.bot) return interaction.reply({ content: '❌ Người này không phải bot.', ephemeral: true });
     trustedBots.add(botUser.id);
-    return interaction.reply({ content: `✅ Đã thêm bot **${botUser.tag}** vào danh sách tin tưởng (tạm thời đến khi bot khởi động lại). Để lưu vĩnh viễn, thêm ID \`${botUser.id}\` vào biến \`ALLOWED_BOTS\` trên Render.`, ephemeral: true });
+    return interaction.reply({ content: `✅ Đã thêm bot **${botUser.tag}** vào danh sách tin tưởng (tạm thời). Để lưu vĩnh viễn, thêm ID \`${botUser.id}\` vào biến \`ALLOWED_BOTS\` trên Render.`, ephemeral: true });
+  }
+
+  if (cmd === 'tat-raid') {
+    if (!tongChu) return interaction.reply({ content: '🩸 Chỉ Tông Chủ mới được tắt Raid Mode!', ephemeral: true });
+    raidUntil = 0;
+    raidJoins = [];
+    return interaction.reply({ content: '✅ Đã tắt Raid Mode và xóa bộ đếm. Mời acc phụ vào lại để test.', ephemeral: true });
+  }
+
+  if (cmd === 'debug-an-ninh') {
+    if (!tongChu) return interaction.reply({ content: '🩸 Chỉ Tông Chủ mới được xem debug!', ephemeral: true });
+    const g = interaction.guild;
+    await g.roles.fetch().catch(() => {});
+    const role = g.roles.cache.find(r => /tiểu bối|tieu boi/i.test(r.name));
+    const check = role ? canAssign(g, role) : { ok: false, reason: 'Không tìm thấy role Tiểu bối' };
+    const now = Date.now();
+    const raidLeft = raidUntil > now ? Math.ceil((raidUntil - now) / 60000) : 0;
+
+    const embed = new EmbedBuilder().setColor(0x3498DB).setTitle('🔎 DEBUG AN NINH')
+      .addFields(
+        { name: 'Kênh chào mừng', value: chWelcome(g) ? `<#${chWelcome(g).id}>` : '❌ Không tìm thấy', inline: true },
+        { name: 'Kênh tạm biệt', value: chFarewell(g) ? `<#${chFarewell(g).id}>` : '❌ Không tìm thấy', inline: true },
+        { name: 'Kênh ngoại đạo', value: chNgoaiDao(g) ? `<#${chNgoaiDao(g).id}>` : '❌ Không tìm thấy', inline: true },
+        { name: 'Kênh nhật ký', value: chLog(g) ? `<#${chLog(g).id}>` : '❌ Không tìm thấy', inline: true },
+        { name: 'Role Tiểu bối', value: role ? `${role.name} (pos ${role.position})` : '❌ Không tìm thấy', inline: true },
+        { name: 'Bot cao nhất', value: g.members.me ? `${g.members.me.roles.highest.name} (pos ${g.members.me.roles.highest.position})` : '?', inline: true },
+        { name: 'Cấp role được?', value: check.ok ? '✅ OK' : `❌ ${check.reason}`, inline: true },
+        { name: 'Raid Mode', value: raidLeft > 0 ? `🛑 Đang bật, còn ${raidLeft} phút` : '✅ Tắt', inline: true }
+      );
+    return interaction.reply({ embeds: [embed], ephemeral: true });
   }
 });
 
