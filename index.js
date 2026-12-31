@@ -92,10 +92,15 @@ function isProtected(m) {
 }
 
 function canAssign(g, role) {
-  if (!role || role.managed) return { ok: false, reason: 'Role không hợp lệ.' };
+  if (!role || role.managed) return { ok: false, reason: 'Role không hợp lệ hoặc là role tích hợp.' };
   const me = g.members.me;
   if (!me) return { ok: false, reason: 'Bot không ở server.' };
-  if (role.position >= me.roles.highest.position) return { ok: false, reason: 'Role nằm trên role cao nhất của bot.' };
+  if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) {
+    return { ok: false, reason: 'Bot thiếu quyền Quản lý vai trò (Manage Roles) ở cấp server.' };
+  }
+  if (role.position >= me.roles.highest.position) {
+    return { ok: false, reason: `Role ${role.name} nằm ngang hoặc trên role cao nhất của bot.` };
+  }
   return { ok: true };
 }
 
@@ -281,6 +286,7 @@ async function ensureBotPerms(g) {
 
     if (!me.permissions.has(PermissionFlagsBits.ViewAuditLog)) console.warn('⚠️ Bot thiếu quyền Xem nhật ký kiểm tra.');
     if (!me.permissions.has(PermissionFlagsBits.ManageChannels)) console.warn('⚠️ Bot thiếu quyền Quản lý kênh.');
+    if (!me.permissions.has(PermissionFlagsBits.ManageRoles)) console.warn('⚠️ Bot thiếu quyền Quản lý vai trò (Manage Roles) — sẽ không cấp được role Tiểu bối!');
   } catch (e) { console.error('ensureBotPerms:', e.message); }
 }
 
@@ -295,7 +301,7 @@ async function ensureChannelPerm(ch) {
   } catch {}
 }
 
-// ====== THỐNG KÊ KÊNH VOICE (KHÔI PHỤC) ======
+// ====== THỐNG KÊ KÊNH VOICE ======
 async function updateStats() {
   for (const g of client.guilds.cache.values()) {
     try {
@@ -436,6 +442,7 @@ client.once('ready', async () => {
 
   try {
     for (const g of client.guilds.cache.values()) {
+      await g.roles.fetch().catch(() => {});
       await g.commands.set(commands).catch(() => {});
     }
   } catch (e) { console.error('Lỗi đăng ký lệnh:', e); }
@@ -449,13 +456,14 @@ client.once('ready', async () => {
 
 client.on('guildCreate', async g => {
   try {
+    await g.roles.fetch().catch(() => {});
     await g.commands.set(commands).catch(() => {});
     await ensureBotPerms(g);
     setTimeout(updateStats, 5000);
   } catch (e) { console.error('guildCreate:', e); }
 });
 
-// ====== CHÀO MỪNG + BOT LẠ + RAID ======
+// ====== CHÀO MỪNG + AUTO ROLE TIỂU BỐI + BOT LẠ + RAID ======
 client.on('guildMemberAdd', async (member) => {
   try {
     const g = member.guild;
@@ -491,17 +499,30 @@ client.on('guildMemberAdd', async (member) => {
       await sendExile(g, { target: null, reason: '>=5 tài khoản vào liên tiếp trong 30 giây. Bật Raid Mode 10 phút!', action: 'CẢNH BÁO RAID JOIN', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
     }
 
+    // ====== AUTO ROLE TIỂU BỐI (SỬA LỖI) ======
+    await g.roles.fetch().catch(() => {});
     const role = g.roles.cache.find(r => /tiểu bối|tieu boi/i.test(r.name));
     let assigned = false;
-    if (role) {
+    if (!role) {
+      console.log('⚠️ Không tìm thấy role Tiểu bối trong server!');
+    } else {
       const check = canAssign(g, role);
-      if (check.ok) { await member.roles.add(role).catch(() => {}); assigned = true; }
-      else console.log(`⚠️ Không cấp được role ${role.name}: ${check.reason}`);
+      if (check.ok) {
+        try {
+          await member.roles.add(role);
+          assigned = true;
+          console.log(`✅ Đã cấp role ${role.name} cho ${member.user.tag}`);
+        } catch (err) {
+          console.error(`❌ Lỗi cấp role ${role.name} cho ${member.user.tag}:`, err.message);
+        }
+      } else {
+        console.log(`⚠️ Không cấp được role ${role.name}: ${check.reason}`);
+      }
     }
 
     const wCh = chWelcome(g) || chBanTra(g);
     if (wCh) {
-      const roleText = assigned && role ? `**${role.name}**` : 'chưa được cấp role';
+      const roleText = assigned && role ? `**${role.name}**` : 'chưa được cấp role (báo Trưởng Lão kiểm tra quyền/thứ tự role)';
       const bt = chBanTra(g);
       const intro = bt ? `<#${bt.id}>` : 'kênh bàn trà';
       const embed = new EmbedBuilder()
@@ -590,7 +611,6 @@ client.on('messageCreate', async (message) => {
   let isFastSpam = false;
   let spamReason = '';
 
-  // 1. Tốc độ: 3 tin / 6 giây
   const arr = (spamMap.get(member.id) || []).filter(t => now - t < 6000);
   arr.push(now);
   spamMap.set(member.id, arr);
@@ -600,7 +620,6 @@ client.on('messageCreate', async (message) => {
     spamMap.set(member.id, []);
   }
 
-  // 2. Lặp nội dung: 3 tin cùng nội dung / 15 giây
   if (!isFastSpam && content.length >= 3) {
     const rec = repeatMap.get(member.id) || { content: '', ts: [] };
     const ts = rec.ts.filter(t => now - t < 15000);
@@ -697,7 +716,6 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
     const isTrigger = ch => ch && /Tạo-Động-Phù|Tạo-Phòng|Tạo-Động/i.test(ch.name || '');
     const isTemp = ch => ch && tempVoices.has(ch.id);
 
-    // 1. TẠO ĐỘNG PHÙ
     if (newState.channel && !member.user.bot && isTrigger(newState.channel) && !tempVoices.has(newState.channelId)) {
       const parent = newState.channel.parent;
       const room = await g.channels.create({
@@ -717,14 +735,12 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
       return;
     }
 
-    // 2. XÓA ĐỘNG PHÙ KHI TRỐNG
     if (oldState.channel && isTemp(oldState.channel) && oldState.channel.members.size === 0) {
       tempVoices.delete(oldState.channel.id);
       await oldState.channel.delete().catch(() => {});
       return;
     }
 
-    // 3. LOG HOẠT ĐỘNG VOICE
     if (member.user.bot) return;
     if (isTemp(oldState.channel) || isTemp(newState.channel) || isTrigger(oldState.channel) || isTrigger(newState.channel)) return;
 
