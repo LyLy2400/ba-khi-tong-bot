@@ -1,14 +1,12 @@
+const dns = require('node:dns');
+try { dns.setDefaultResultOrder('ipv4first'); } catch {}
+try { require('node:net').setDefaultAutoSelectFamily(false); } catch {}
+
 const {
   Client, GatewayIntentBits, EmbedBuilder, SlashCommandBuilder,
   ChannelType, PermissionFlagsBits, AuditLogEvent, ActivityType
 } = require('discord.js');
 const express = require('express');
-const dns = require('dns');
-const net = require('net');
-
-// ====== ÉP IPv4 ĐỂ TRÁNH TREO WEBSOCKET DISCORD TRÊN RENDER ======
-try { dns.setDefaultResultOrder('ipv4first'); } catch {}
-try { net.setDefaultAutoSelectFamily(true); } catch {}
 
 // ====== WEB KEEP-ALIVE ======
 const app = express();
@@ -43,12 +41,15 @@ const client = new Client({
     GatewayIntentBits.GuildVoiceStates,
     GatewayIntentBits.GuildWebhooks,
     GatewayIntentBits.GuildModeration
-  ]
+  ],
+  rest: { timeout: 30000 }
 });
 
 client.on('error', e => console.error('⚠️ Client error:', e.message));
 client.on('shardError', e => console.error('⚠️ Shard error:', e.message));
-client.on('warn', m => console.warn('⚠️ Client warn:', m));
+client.on('shardDisconnect', (e, id) => console.warn(`⚠️ Shard ${id} disconnect:`, e?.code || e));
+client.on('shardReconnecting', id => console.log(`🔄 Shard ${id} reconnecting...`));
+client.on('shardResume', (id, replayed) => console.log(`✅ Shard ${id} resumed (replayed ${replayed})`));
 
 // ====== TRẠNG THÁI ======
 const trustedBots = new Set();
@@ -245,7 +246,7 @@ async function safePunish(g, member, type, reason, actorTag = 'Hệ Thống Bá 
 }
 
 // ====== AUDIT LOG ======
-async function findExec(g, type, targetId, withinMs = 12000, includeBot = false) {
+async function findExec(g, type, targetId, withinMs = 15000, includeBot = false) {
   try {
     const logs = await g.fetchAuditLogs({ limit: 10, type });
     const now = Date.now();
@@ -448,7 +449,7 @@ const commands = [
   new SlashCommandBuilder().setName('debug-an-ninh').setDescription('Kiểm tra kênh/role/quyền và trạng thái Raid (Tông Chủ)'),
 ].map(c => c.toJSON());
 
-// ====== READY (hỗ trợ cả ready và clientReady) ======
+// ====== READY ======
 let readyLogged = false;
 async function onBotReady() {
   if (readyLogged) return;
@@ -569,8 +570,9 @@ client.on('guildMemberRemove', async (member) => {
     const g = member.guild;
     if (member.user.bot) return;
 
-    const kickRes = await findExec(g, AuditLogEvent.MemberKick, member.id, 12000, true);
-    const banRes = await findExec(g, AuditLogEvent.MemberBanAdd, member.id, 12000, true);
+    await new Promise(r => setTimeout(r, 800));
+    const kickRes = await findExec(g, AuditLogEvent.MemberKick, member.id, 15000, true);
+    const banRes = await findExec(g, AuditLogEvent.MemberBanAdd, member.id, 15000, true);
 
     if (kickRes) {
       const exec = kickRes.executor;
@@ -705,7 +707,8 @@ async function warnUser(member, channel, reason) {
 client.on('messageDelete', async (message) => {
   try {
     if (!message.guild || message.author?.id === client.user.id) return;
-    const res = await findExec(message.guild, AuditLogEvent.MessageDelete, message.author?.id, 10000, false);
+    await new Promise(r => setTimeout(r, 600));
+    const res = await findExec(message.guild, AuditLogEvent.MessageDelete, message.author?.id, 12000, false);
     if (res && res.executor.id === client.user.id) return;
 
     const execText = res?.executor ? `${res.executor.user.tag} (${res.executor.id})` : 'Không xác định';
@@ -726,7 +729,8 @@ client.on('messageDelete', async (message) => {
 client.on('messageDeleteBulk', async (messages, channel) => {
   try {
     if (!channel.guild) return;
-    const res = await findExec(channel.guild, AuditLogEvent.MessageBulkDelete, channel.id, 10000, false);
+    await new Promise(r => setTimeout(r, 600));
+    const res = await findExec(channel.guild, AuditLogEvent.MessageBulkDelete, channel.id, 12000, false);
     if (res && res.executor.id === client.user.id) return;
     const execText = res?.executor ? `${res.executor.user.tag} (${res.executor.id})` : 'Không xác định';
     const embed = new EmbedBuilder().setColor(0xE67E22).setTitle('🗑️ XÓA HÀNG LOẠT TIN NHẮN')
@@ -795,6 +799,7 @@ client.on('guildMemberUpdate', async (oldM, newM) => {
     const removed = oldM.roles.cache.filter(r => !newM.roles.cache.has(r.id));
     if (!added.size && !removed.size) return;
 
+    await new Promise(r => setTimeout(r, 600));
     const res = await findExec(newM.guild, AuditLogEvent.MemberRoleUpdate, newM.id, 12000, false);
     const exec = res?.executor;
     if (exec && exec.id === client.user.id) return;
@@ -833,6 +838,7 @@ client.on('guildMemberUpdate', async (oldM, newM) => {
 client.on('guildBanAdd', async (ban) => {
   try {
     const g = ban.guild;
+    await new Promise(r => setTimeout(r, 500));
     const res = await findExec(g, AuditLogEvent.MemberBanAdd, ban.user.id, 12000, false);
     if (!res) return;
     const exec = res.executor;
@@ -844,6 +850,7 @@ client.on('guildBanAdd', async (ban) => {
 
 client.on('channelDelete', async (channel) => {
   if (!channel.guild) return;
+  await new Promise(r => setTimeout(r, 500));
   const res = await findExec(channel.guild, AuditLogEvent.ChannelDelete, channel.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
@@ -856,6 +863,7 @@ client.on('channelDelete', async (channel) => {
 client.on('channelCreate', async (channel) => {
   if (!channel.guild) return;
   await ensureChannelPerm(channel);
+  await new Promise(r => setTimeout(r, 500));
   const res = await findExec(channel.guild, AuditLogEvent.ChannelCreate, channel.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
@@ -864,6 +872,7 @@ client.on('channelCreate', async (channel) => {
 });
 
 client.on('roleDelete', async (role) => {
+  await new Promise(r => setTimeout(r, 500));
   const res = await findExec(role.guild, AuditLogEvent.RoleDelete, role.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
@@ -874,6 +883,7 @@ client.on('roleDelete', async (role) => {
 });
 
 client.on('roleCreate', async (role) => {
+  await new Promise(r => setTimeout(r, 500));
   const res = await findExec(role.guild, AuditLogEvent.RoleCreate, role.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
@@ -884,6 +894,7 @@ client.on('roleCreate', async (role) => {
 client.on('roleUpdate', async (oldR, newR) => {
   const becameDanger = DANGER_FLAGS.some(p => !oldR.permissions.has(p) && newR.permissions.has(p));
   if (!becameDanger) return;
+  await new Promise(r => setTimeout(r, 500));
   const res = await findExec(newR.guild, AuditLogEvent.RoleUpdate, newR.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
@@ -904,7 +915,8 @@ client.on('roleUpdate', async (oldR, newR) => {
 client.on('webhooksUpdate', async (channel) => {
   try {
     const g = channel.guild;
-    const res = await findExec(g, AuditLogEvent.WebhookCreate, null, 10000, false);
+    await new Promise(r => setTimeout(r, 800));
+    const res = await findExec(g, AuditLogEvent.WebhookCreate, null, 12000, false);
     if (!res) return;
     const exec = res.executor;
     if (exec.id === client.user.id || isTongChu(exec)) return;
@@ -1055,10 +1067,15 @@ client.on('interactionCreate', async (interaction) => {
 });
 
 // ====== ĐĂNG NHẬP DISCORD CÓ TIMEOUT + RETRY ======
+let loggingIn = false;
 async function loginWithRetry() {
-  let token = (process.env.TOKEN || '').trim().replace(/^Bot\s+/i, '').replace(/^["']|["']$/g, '');
+  if (loggingIn) return;
+  loggingIn = true;
+
+  const token = (process.env.TOKEN || '').trim().replace(/^Bot\s+/i, '').replace(/^["']|["']$/g, '');
   if (!token) {
     console.error('❌ THIẾU BIẾN TOKEN TRÊN RENDER! Hãy thêm TOKEN vào Environment Variables.');
+    loggingIn = false;
     return;
   }
 
@@ -1067,11 +1084,13 @@ async function loginWithRetry() {
   try {
     await Promise.race([
       client.login(token),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout 25 giây khi kết nối Discord Gateway (có thể kẹt mạng/IPv6)')), 25000))
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout 45 giây khi kết nối Discord Gateway')), 45000))
     ]);
     console.log('✅ Đăng nhập Discord thành công!');
+    loggingIn = false;
   } catch (err) {
     console.error('❌ LỖI ĐĂNG NHẬP DISCORD:', err.message);
+    loggingIn = false;
     setTimeout(loginWithRetry, 15000);
   }
 }
