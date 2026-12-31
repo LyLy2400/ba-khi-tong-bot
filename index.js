@@ -1,6 +1,6 @@
 const {
-  Client, GatewayIntentBits, EmbedBuilder,
-  ChannelType, PermissionFlagsBits, AuditLogEvent
+  Client, GatewayIntentBits, EmbedBuilder, SlashCommandBuilder,
+  ChannelType, PermissionFlagsBits, AuditLogEvent, ActivityType
 } = require('discord.js');
 const express = require('express');
 
@@ -9,19 +9,21 @@ const app = express();
 app.get('/', (req, res) => res.send('🐉 Hệ Thống Bá Khí đang trấn giữ 24/7!'));
 app.listen(process.env.PORT || 3000, () => console.log('Web keep-alive đã chạy'));
 
-// ====== CHỐNG CRASH ======
-process.on('unhandledRejection', err => console.error('⚠️ UnhandledRejection:', err));
-process.on('uncaughtException', err => console.error('⚠️ UncaughtException:', err));
+process.on('unhandledRejection', e => console.error('⚠️ UnhandledRejection:', e));
+process.on('uncaughtException', e => console.error('⚠️ UncaughtException:', e));
 
 // ====== CẤU HÌNH ======
-const MAX_AUTO_PUNISH_PER_MIN = 3;
-const AUTO_LOCK_MS = 10 * 60 * 1000;
-const RAID_WINDOW_MS = 30 * 1000;
-const RAID_MODE_MS = 10 * 60 * 1000;
-const ANOMALY_WINDOW_MS = 10 * 1000;
+const MAX_AUTO = 3;
+const LOCK_MS = 10 * 60 * 1000;
+const RAID_WIN = 30 * 1000;
+const RAID_MS = 10 * 60 * 1000;
+const ANOM_WIN = 10 * 1000;
 
-const ALLOWED_BOTS = (process.env.ALLOWED_BOTS || '').split(',').map(s => s.trim()).filter(Boolean);
-const SAFE_ROLE_KEYWORDS = (process.env.SAFE_ROLES || 'tông chủ,tạp vụ nha đầu ngốc').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+const ALLOWED_BOTS = (process.env.ALLOWED_BOTS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
+const SAFE_ROLES = (process.env.SAFE_ROLES || 'tông chủ,tạp vụ nha đầu ngốc')
+  .split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 
 // ====== BOT ======
 const client = new Client({
@@ -36,454 +38,500 @@ const client = new Client({
   ]
 });
 
-// ====== TRẠNG THÁI ======
 const trustedBots = new Set();
-const recentAuditCache = new Set();
-const anomalyTracker = new Map();
+const auditCache = new Set();
+const anomalies = new Map();
 const spamMap = new Map();
-const warnMap = new Map();
+const warns = new Map();
 
-let autoPunishTimes = [];
-let defenseLockedUntil = 0;
+let punishTimes = [];
+let lockedUntil = 0;
 let raidJoins = [];
-let raidModeUntil = 0;
-let sweepRunning = false;
+let raidUntil = 0;
+let sweepBusy = false;
 
 // ====== TIỆN ÍCH ======
-function vnTime(date = new Date()) {
-  const d = new Date(date.getTime() + 7 * 3600 * 1000);
+function vnTime(d = new Date()) {
+  const t = new Date(d.getTime() + 7 * 3600000);
   const p = n => String(n).padStart(2, '0');
-  return `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())} - ${p(d.getUTCDate())}/${p(d.getUTCMonth() + 1)}/${d.getUTCFullYear()}`;
+  return `${p(t.getUTCHours())}:${p(t.getUTCMinutes())}:${p(t.getUTCSeconds())} - ${p(t.getUTCDate())}/${p(t.getUTCMonth() + 1)}/${t.getUTCFullYear()}`;
 }
 
-function findTextChannel(guild, regex) {
-  return guild?.channels?.cache?.find(c => c.type === ChannelType.GuildText && regex.test(c.name));
+function findText(g, re) {
+  return g?.channels?.cache?.find(c => c.type === ChannelType.GuildText && re.test(c.name));
 }
 
-const getExileChannel = g => findTextChannel(g, /trục[- ]?xuất|truc[- ]?xuat/i);
-const getWelcomeChannel = g => findTextChannel(g, /bái[- ]?sư|bai[- ]?su|chào[- ]?mừng|welcome/i);
-const getFarewellChannel = g => findTextChannel(g, /phi[- ]?thăng|phi[- ]?thang|tạm[- ]?biệt|goodbye/i);
-const getBanTraChannel = g => findTextChannel(g, /bàn[- ]?trà|ban[- ]?tra/i);
-const getNgoaiDaoChannel = g => findTextChannel(g, /ngoại[- ]?đạo|ngoai[- ]?dao/i);
-const getLogChannel = g => findTextChannel(g, /nhật[- ]?kí|nhật[- ]?ký|nhat[- ]?ky|audit[- ]?log/i);
+const chExile = g => findText(g, /trục[- ]?xuất|truc[- ]?xuat/i);
+const chWelcome = g => findText(g, /bái[- ]?sư|bai[- ]?su|chào[- ]?mừng|welcome/i);
+const chFarewell = g => findText(g, /phi[- ]?thăng|phi[- ]?thang|tạm[- ]?biệt|goodbye/i);
+const chBanTra = g => findText(g, /bàn[- ]?trà|ban[- ]?tra/i);
+const chNgoaiDao = g => findText(g, /ngoại[- ]?đạo|ngoai[- ]?dao/i);
+const chLog = g => findText(g, /nhật[- ]?kí|nhật[- ]?ký|nhat[- ]?ky|audit[- ]?log/i);
 
 // ====== ROLE & BẢO VỆ ======
-function getTruongLaoPos(guild) {
-  const r = guild.roles.cache.find(role => /trưởng lão|truong lao/i.test(role.name));
+function getTLPos(g) {
+  const r = g.roles.cache.find(x => /trưởng lão|truong lao/i.test(x.name));
   return r ? r.position : null;
 }
 
-function isTongChu(member) {
-  if (!member) return false;
-  if (member.id === member.guild.ownerId) return true;
-  return member.roles.cache.some(r => /tông chủ|tong chu|phó tông chủ/i.test(r.name));
+function isTongChu(m) {
+  if (!m) return false;
+  if (m.id === m.guild.ownerId) return true;
+  return m.roles.cache.some(r => /tông chủ|tong chu|phó tông chủ/i.test(r.name));
 }
 
-function isProtectedMember(member) {
-  if (!member) return true;
-  if (member.id === member.guild.ownerId) return true;
-  if (member.user?.bot) return true;
-  if (isTongChu(member)) return true;
-  if (member.roles.cache.some(r => /trưởng lão|phó tông chủ|tông chủ|truong lao/i.test(r.name))) return true;
-  const tlPos = getTruongLaoPos(member.guild);
-  if (tlPos !== null && member.roles.highest.position >= tlPos) return true;
-  return false;
+function isProtected(m) {
+  if (!m) return true;
+  if (m.id === m.guild.ownerId) return true;
+  if (m.user?.bot) return true;
+  if (isTongChu(m)) return true;
+  if (m.roles.cache.some(r => /trưởng lão|phó tông chủ|tông chủ|truong lao/i.test(r.name))) return true;
+  const pos = getTLPos(m.guild);
+  return pos !== null && m.roles.highest.position >= pos;
 }
 
-function canAssignRole(guild, role) {
-  if (!role || role.managed) return { ok: false, reason: 'Role không hợp lệ hoặc tích hợp.' };
-  const me = guild.members.me;
-  if (!me) return { ok: false, reason: 'Bot không ở trong server.' };
-  if (role.position >= me.roles.highest.position) return { ok: false, reason: `Role ${role.name} nằm ngang hoặc trên role cao nhất của bot.` };
+function canAssign(g, role) {
+  if (!role || role.managed) return { ok: false, reason: 'Role không hợp lệ.' };
+  const me = g.members.me;
+  if (!me) return { ok: false, reason: 'Bot không ở server.' };
+  if (role.position >= me.roles.highest.position) return { ok: false, reason: 'Role nằm trên role cao nhất của bot.' };
   return { ok: true };
 }
 
 function isSafeRole(role) {
   if (!role) return false;
-  const lower = role.name.toLowerCase();
-  if (SAFE_ROLE_KEYWORDS.some(k => lower.includes(k))) return true;
+  const l = role.name.toLowerCase();
+  if (SAFE_ROLES.some(k => l.includes(k))) return true;
   if (role.managed && role.tags?.botId && trustedBots.has(role.tags.botId)) return true;
   return false;
 }
 
-const DANGEROUS_PERM_NAMES = ['Administrator','ManageGuild','ManageRoles','ManageChannels','BanMembers','KickMembers'];
-const DANGEROUS_PERM_FLAGS = [
-  PermissionFlagsBits.Administrator, PermissionFlagsBits.ManageGuild,
-  PermissionFlagsBits.ManageRoles, PermissionFlagsBits.ManageChannels,
-  PermissionFlagsBits.BanMembers, PermissionFlagsBits.KickMembers
+const DANGER_NAMES = ['Administrator', 'ManageGuild', 'ManageRoles', 'ManageChannels', 'BanMembers', 'KickMembers'];
+const DANGER_FLAGS = [
+  PermissionFlagsBits.Administrator,
+  PermissionFlagsBits.ManageGuild,
+  PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.ManageChannels,
+  PermissionFlagsBits.BanMembers,
+  PermissionFlagsBits.KickMembers
 ];
 
-async function removeDangerousPermissions(role) {
+async function removeDangerPerms(role) {
   try {
-    const safe = role.permissions.toArray().filter(p => !DANGEROUS_PERM_NAMES.includes(p));
+    const safe = role.permissions.toArray().filter(p => !DANGER_NAMES.includes(p));
     await role.setPermissions(safe);
     return true;
-  } catch (e) { console.error('Lỗi gỡ quyền nguy hiểm role:', e.message); return false; }
+  } catch (e) { console.error('Lỗi gỡ quyền role:', e.message); return false; }
 }
 
 // ====== CIRCUIT BREAKER ======
 function canAutoPunish() {
   const now = Date.now();
-  if (now < defenseLockedUntil) return false;
-  autoPunishTimes = autoPunishTimes.filter(t => now - t < 60 * 1000);
-  return autoPunishTimes.length < MAX_AUTO_PUNISH_PER_MIN;
+  if (now < lockedUntil) return false;
+  punishTimes = punishTimes.filter(t => now - t < 60000);
+  return punishTimes.length < MAX_AUTO;
 }
-function recordAutoPunish() {
+
+function recordPunish() {
   const now = Date.now();
-  autoPunishTimes.push(now);
-  if (autoPunishTimes.length >= MAX_AUTO_PUNISH_PER_MIN) {
-    defenseLockedUntil = now + AUTO_LOCK_MS;
-    console.log('🛑 KÍCH HOẠT KHÓA AN TOÀN PHÒNG THỦ 10 PHÚT!');
+  punishTimes.push(now);
+  if (punishTimes.length >= MAX_AUTO) {
+    lockedUntil = now + LOCK_MS;
+    console.log('🛑 KHÓA AN TOÀN 10 PHÚT DO XỬ LÝ QUÁ NHIỀU!');
   }
 }
 
 // ====== GỬI LOG ======
-async function sendLog(guild, embed, pingOwner = false) {
+async function sendLog(g, embed, ping = false) {
   try {
-    const ch = getLogChannel(guild) || getExileChannel(guild);
-    if (!ch) { console.warn('⚠️ Không tìm thấy kênh nhật ký / trục xuất để gửi log.'); return false; }
+    const ch = chLog(g) || chExile(g);
+    if (!ch) { console.warn('⚠️ Không có kênh nhật ký/trục xuất.'); return false; }
     const payload = { embeds: [embed] };
-    if (pingOwner && guild.ownerId) payload.content = `<@${guild.ownerId}>`;
+    if (ping && g.ownerId) payload.content = `<@${g.ownerId}>`;
     await ch.send(payload);
     return true;
-  } catch (e) { console.error('❌ Lỗi gửi log (kiểm tra quyền bot ở kênh nhật ký):', e.message); return false; }
+  } catch (e) {
+    console.error('❌ Lỗi gửi log (kiểm tra quyền bot ở kênh nhật ký):', e.message);
+    return false;
+  }
 }
 
-async function sendExileReport(guild, { title, target, reason, action = 'TRỤC XUẤT', actorTag = 'Hệ Thống Bá Khí', protectedCase = false }) {
+async function sendExile(g, { title, target, reason, action = 'TRỤC XUẤT', actorTag = 'Hệ Thống Bá Khí', protectedCase = false }) {
   try {
-    const targetText = target ? `${target.tag || target.username || target.id} (${target.id})` : 'Không xác định';
+    const tText = target ? `${target.tag || target.username || target.id} (${target.id})` : 'Không xác định';
     const finalTitle = title || (protectedCase ? '⚠️ CẢNH BÁO AN NINH — CHỜ TÔNG CHỦ' : '🚫 THIÊN ĐẠO TRỤC XUẤT');
     const embed = new EmbedBuilder().setColor(protectedCase ? 0xF39C12 : 0xE74C3C).setTitle(finalTitle).setTimestamp();
+
     if (protectedCase) {
-      embed.setDescription(`⚠️ **Phát hiện bất thường nhưng đối tượng thuộc diện bảo vệ (Trưởng Lão trở lên / Tông Chủ / Bot).**\nHệ thống **KHÔNG tự động xử lý** để tránh sai sót. Kính trình Tông Chủ xem xét!\n\n**Đối tượng:** ${targetText}\n**Dấu hiệu:** ${reason}`);
+      embed.setDescription(
+        `⚠️ **Phát hiện bất thường nhưng đối tượng thuộc diện bảo vệ (Trưởng Lão trở lên / Tông Chủ / Bot).**\n` +
+        `Hệ thống **KHÔNG tự động xử lý** để tránh sai sót.\n\n` +
+        `**Đối tượng:** ${tText}\n**Dấu hiệu:** ${reason}`
+      );
     } else {
-      embed.setDescription(`Thiên đạo lẫn cả toàn tông đã thấy sự bẩn bửa, súc sinh của bạn.\n\n**Kẻ phạm tội:** ${targetText}\n**Tội trạng:** ${reason}\n\nBạn đã bị trời đất phế căn cơ, tước bỏ mọi tư cách đệ tử Bá Khí Tông và **CÚT ĐI**! Đừng bao giờ ngoảnh mặt lại nơi này!`);
+      embed.setDescription(
+        `Thiên đạo lẫn cả toàn tông đã thấy sự bẩn bửa, súc sinh của bạn.\n\n` +
+        `**Kẻ phạm tội:** ${tText}\n**Tội trạng:** ${reason}\n\n` +
+        `Bạn đã bị trời đất phế căn cơ, tước bỏ mọi tư cách đệ tử Bá Khí Tông và **CÚT ĐI**!`
+      );
     }
+
     embed.addFields(
       { name: 'Hình phạt', value: action, inline: true },
       { name: 'Người thực thi', value: actorTag, inline: true },
       { name: 'Thời gian', value: vnTime(), inline: true }
     );
-    await sendLog(guild, embed, protectedCase);
-  } catch (e) { console.error('Lỗi sendExileReport:', e.message); }
+    await sendLog(g, embed, protectedCase);
+  } catch (e) { console.error('Lỗi sendExile:', e.message); }
 }
 
 // ====== XỬ LÝ AN TOÀN ======
-async function safePunishMember(guild, member, actionType, reason, actorTag = 'Hệ Thống Bá Khí') {
-  if (!member) return { ok: false, reason: 'Không tìm thấy thành viên.' };
-  if (member.id === guild.ownerId || member.id === client.user.id || member.user.bot) {
-    await sendExileReport(guild, { target: member.user, reason, action: 'KHÔNG XỬ LÝ (ĐỐI TƯỢNG BẢO VỆ)', actorTag, protectedCase: true });
-    return { ok: false, reason: 'protected' };
+async function safePunish(g, member, type, reason, actorTag = 'Hệ Thống Bá Khí') {
+  if (!member) return { ok: false };
+  if (member.id === g.ownerId || member.id === client.user.id || member.user.bot) {
+    await sendExile(g, { target: member.user, reason, action: 'KHÔNG XỬ LÝ (ĐỐI TƯỢNG BẢO VỆ)', actorTag, protectedCase: true });
+    return { ok: false };
   }
-  if (isProtectedMember(member)) {
-    await sendExileReport(guild, { target: member.user, reason, action: 'KHÔNG TỰ ĐỘNG XỬ LÝ (ROLE TRƯỞNG LÃO TRỞ LÊN)', actorTag, protectedCase: true });
-    return { ok: false, reason: 'protected_role' };
+  if (isProtected(member)) {
+    await sendExile(g, { target: member.user, reason, action: 'KHÔNG TỰ ĐỘNG XỬ LÝ (ROLE TRƯỞNG LÃO TRỞ LÊN)', actorTag, protectedCase: true });
+    return { ok: false };
   }
   if (!canAutoPunish()) {
-    await sendExileReport(guild, { target: member.user, reason: `${reason} (Bị khóa do hệ thống đã xử lý quá nhiều trong 1 phút)`, action: 'TẠM KHÓA TỰ ĐỘNG - CHỜ TÔNG CHỦ', actorTag, protectedCase: true });
-    return { ok: false, reason: 'circuit_breaker' };
+    await sendExile(g, { target: member.user, reason: `${reason} (Bị khóa do xử lý quá nhiều trong 1 phút)`, action: 'TẠM KHÓA - CHỜ TÔNG CHỦ', actorTag, protectedCase: true });
+    return { ok: false };
   }
+
   try {
-    let doneAction = null;
-    if (actionType === 'ban') {
-      if (member.bannable) { await member.ban({ reason }); doneAction = 'BAN (Trục xuất vĩnh viễn)'; }
-      else if (member.kickable) { await member.kick(reason); doneAction = 'KICK (Fallback)'; }
-      else if (member.moderatable) { await member.timeout(24 * 3600 * 1000, reason).catch(() => {}); doneAction = 'TIMEOUT 24H (Fallback)'; }
-    } else if (actionType === 'kick') {
-      if (member.kickable) { await member.kick(reason); doneAction = 'KICK'; }
-      else if (member.moderatable) { await member.timeout(24 * 3600 * 1000, reason).catch(() => {}); doneAction = 'TIMEOUT 24H (Fallback)'; }
-    } else if (actionType === 'timeout') {
-      if (member.moderatable) { await member.timeout(3600 * 1000, reason).catch(() => {}); doneAction = 'TIMEOUT 1 GIỜ'; }
+    let done = null;
+    if (type === 'ban') {
+      if (member.bannable) { await member.ban({ reason }); done = 'BAN (Trục xuất vĩnh viễn)'; }
+      else if (member.kickable) { await member.kick(reason); done = 'KICK (Fallback)'; }
+      else if (member.moderatable) { await member.timeout(24 * 3600000, reason).catch(() => {}); done = 'TIMEOUT 24H (Fallback)'; }
+    } else if (type === 'kick') {
+      if (member.kickable) { await member.kick(reason); done = 'KICK'; }
+      else if (member.moderatable) { await member.timeout(24 * 3600000, reason).catch(() => {}); done = 'TIMEOUT 24H (Fallback)'; }
+    } else if (type === 'timeout') {
+      if (member.moderatable) { await member.timeout(3600000, reason).catch(() => {}); done = 'TIMEOUT 1 GIỜ'; }
     }
-    if (doneAction) {
-      recordAutoPunish();
-      await sendExileReport(guild, { target: member.user, reason, action: doneAction, actorTag, protectedCase: false });
-      return { ok: true, action: doneAction };
+
+    if (done) {
+      recordPunish();
+      await sendExile(g, { target: member.user, reason, action: done, actorTag, protectedCase: false });
+      return { ok: true, action: done };
     }
-    await sendExileReport(guild, { target: member.user, reason, action: 'THẤT BẠI (Thiếu quyền hoặc cấp bậc cao hơn bot)', actorTag, protectedCase: true });
-    return { ok: false, reason: 'unactionable' };
-  } catch (e) { console.error('safePunishMember error:', e.message); return { ok: false, reason: e.message }; }
+    await sendExile(g, { target: member.user, reason, action: 'THẤT BẠI (Thiếu quyền / cấp bậc cao hơn bot)', actorTag, protectedCase: true });
+    return { ok: false };
+  } catch (e) { console.error('safePunish:', e.message); return { ok: false }; }
 }
 
 // ====== AUDIT LOG ======
-async function findAuditExecutor(guild, type, targetId, withinMs = 12000, includeBot = false) {
+async function findExec(g, type, targetId, withinMs = 12000, includeBot = false) {
   try {
-    const logs = await guild.fetchAuditLogs({ limit: 10, type });
+    const logs = await g.fetchAuditLogs({ limit: 10, type });
     const now = Date.now();
     const entry = logs.entries.find(e => (!targetId || e.targetId === targetId) && (now - e.createdTimestamp) <= withinMs);
     if (!entry || !entry.executorId) return null;
-    const executor = await guild.members.fetch(entry.executorId).catch(() => null);
+    const executor = await g.members.fetch(entry.executorId).catch(() => null);
     if (!executor) return null;
     if (executor.user.bot && !includeBot) return null;
+
     const key = `${type}_${entry.id}`;
-    if (recentAuditCache.has(key)) return null;
-    recentAuditCache.add(key);
-    if (recentAuditCache.size > 300) recentAuditCache.delete(recentAuditCache.values().next().value);
+    if (auditCache.has(key)) return null;
+    auditCache.add(key);
+    if (auditCache.size > 300) auditCache.delete(auditCache.values().next().value);
     return { executor, entry };
   } catch { return null; }
 }
 
-// ====== TRACK BẤT THƯỜNG ======
-function trackAnomaly(guild, executorId, eventKey, threshold, windowMs = ANOMALY_WINDOW_MS) {
+function trackAnomaly(g, execId, evt, threshold, win = ANOM_WIN) {
   const now = Date.now();
-  const key = `${guild.id}:${executorId}:${eventKey}`;
-  const arr = (anomalyTracker.get(key) || []).filter(t => now - t <= windowMs);
+  const key = `${g.id}:${execId}:${evt}`;
+  const arr = (anomalies.get(key) || []).filter(t => now - t <= win);
   arr.push(now);
-  anomalyTracker.set(key, arr);
-  if (anomalyTracker.size > 500) anomalyTracker.clear();
+  anomalies.set(key, arr);
+  if (anomalies.size > 500) anomalies.clear();
   return arr.length >= threshold;
 }
-async function handleAnomaly(guild, executor, description, severe = true) {
-  if (!executor) return;
-  if (executor.id === guild.ownerId || executor.user?.bot || isProtectedMember(executor)) {
-    await sendExileReport(guild, { target: executor.user, reason: description, action: 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+
+async function handleAnomaly(g, exec, desc, severe = true) {
+  if (!exec) return;
+  if (exec.id === g.ownerId || exec.user?.bot || isProtected(exec)) {
+    await sendExile(g, { target: exec.user, reason: desc, action: 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
     return;
   }
-  await safePunishMember(guild, executor, severe ? 'ban' : 'timeout', description, 'Hệ Thống Giám Sát An Ninh');
+  await safePunish(g, exec, severe ? 'ban' : 'timeout', desc, 'Hệ Thống Giám Sát An Ninh');
 }
 
-// ====== TỰ CẤP QUYỀN CHO BOT Ở TẤT CẢ KÊNH ======
-async function ensureBotPermissions(guild) {
+// ====== TỰ CẤP QUYỀN CHO BOT ======
+async function ensureBotPerms(g) {
   try {
-    const me = guild.members.me;
+    const me = g.members.me;
     if (!me) return;
-    const botRole = me.roles.botRole || me.roles.highest;
 
-    const textPerms = {
-      ViewChannel: true, SendMessages: true, ReadMessageHistory: true,
-      EmbedLinks: true, AttachFiles: true, ManageMessages: true,
-      AddReactions: true, UseApplicationCommands: true
-    };
-    const voicePerms = {
-      ViewChannel: true, Connect: true, Speak: true,
-      MoveMembers: true, ManageChannels: true
-    };
-    const categoryPerms = {
-      ViewChannel: true, SendMessages: true, ReadMessageHistory: true,
-      EmbedLinks: true, AttachFiles: true, ManageMessages: true,
-      Connect: true, Speak: true, ManageChannels: true
-    };
+    const textPerms = { ViewChannel: true, SendMessages: true, ReadMessageHistory: true, EmbedLinks: true, AttachFiles: true, ManageMessages: true, AddReactions: true, UseApplicationCommands: true };
+    const voicePerms = { ViewChannel: true, Connect: true, Speak: true, MoveMembers: true, ManageChannels: true };
+    const catPerms = { ...textPerms, Connect: true, Speak: true, ManageChannels: true };
 
-    for (const ch of guild.channels.cache.values()) {
+    for (const ch of g.channels.cache.values()) {
       try {
-        if (ch.type === ChannelType.GuildCategory) {
-          await ch.permissionOverwrites.edit(me, categoryPerms).catch(() => {});
-        } else if (ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement || ch.type === ChannelType.GuildForum) {
-          await ch.permissionOverwrites.edit(me, textPerms).catch(() => {});
-        } else if (ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice) {
-          await ch.permissionOverwrites.edit(me, voicePerms).catch(() => {});
-        }
+        if (ch.type === ChannelType.GuildCategory) await ch.permissionOverwrites.edit(me, catPerms).catch(() => {});
+        else if (ch.type === ChannelType.GuildText || ch.type === ChannelType.GuildAnnouncement || ch.type === ChannelType.GuildForum) await ch.permissionOverwrites.edit(me, textPerms).catch(() => {});
+        else if (ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice) await ch.permissionOverwrites.edit(me, voicePerms).catch(() => {});
       } catch {}
     }
 
-    if (!me.permissions.has(PermissionFlagsBits.ViewAuditLog)) {
-      console.warn('⚠️ Bot thiếu quyền View Audit Log (Xem nhật ký kiểm tra) — không thể đọc ai đã làm gì.');
-    }
-    if (!me.permissions.has(PermissionFlagsBits.ManageChannels)) {
-      console.warn('⚠️ Bot thiếu quyền Manage Channels (Quản lý kênh) — không thể tự cấp quyền ở kênh mới hoặc tạo Động Phù.');
-    }
-  } catch (e) { console.error('Lỗi ensureBotPermissions:', e.message); }
+    if (!me.permissions.has(PermissionFlagsBits.ViewAuditLog)) console.warn('⚠️ Bot thiếu quyền Xem nhật ký kiểm tra (View Audit Log).');
+    if (!me.permissions.has(PermissionFlagsBits.ManageChannels)) console.warn('⚠️ Bot thiếu quyền Quản lý kênh (Manage Channels).');
+  } catch (e) { console.error('ensureBotPerms:', e.message); }
 }
 
-async function ensureBotPermissionsForChannel(channel) {
+async function ensureChannelPerm(ch) {
   try {
-    const guild = channel.guild;
-    const me = guild.members.me;
+    const me = ch.guild.members.me;
     if (!me) return;
-
-    const perms = channel.type === ChannelType.GuildVoice || channel.type === ChannelType.GuildStageVoice
+    const perms = ch.type === ChannelType.GuildVoice || ch.type === ChannelType.GuildStageVoice
       ? { ViewChannel: true, Connect: true, Speak: true, MoveMembers: true, ManageChannels: true }
       : { ViewChannel: true, SendMessages: true, ReadMessageHistory: true, EmbedLinks: true, AttachFiles: true, ManageMessages: true, AddReactions: true, UseApplicationCommands: true };
-
-    await channel.permissionOverwrites.edit(me, perms).catch(() => {});
+    await ch.permissionOverwrites.edit(me, perms).catch(() => {});
   } catch {}
 }
 
-// ====== QUÉT AN NINH CHỦ ĐỘNG ======
+// ====== QUÉT AN NINH CHỦ ĐỘNG (KHÔNG KICK BOT LẠ ĐỊNH KỲ) ======
 async function proactiveSweep() {
-  if (sweepRunning) return;
-  sweepRunning = true;
+  if (sweepBusy) return;
+  sweepBusy = true;
   try {
-    for (const guild of client.guilds.cache.values()) {
-      await ensureBotPermissions(guild);
+    for (const g of client.guilds.cache.values()) {
+      await ensureBotPerms(g);
 
-      // 1. Webhook lạ
-      const textChannels = guild.channels.cache.filter(c => c.type === ChannelType.GuildText);
-      for (const ch of textChannels.values()) {
+      // 1. Xóa webhook lạ
+      const textChs = g.channels.cache.filter(c => c.type === ChannelType.GuildText);
+      for (const ch of textChs.values()) {
         const hooks = await ch.fetchWebhooks().catch(() => null);
         if (!hooks) continue;
         for (const wh of hooks.values()) {
-          const ownerId = wh.owner?.id;
-          const trusted = ownerId && (ownerId === guild.ownerId || ownerId === client.user.id || trustedBots.has(ownerId));
+          const oid = wh.owner?.id;
+          const trusted = oid && (oid === g.ownerId || oid === client.user.id || trustedBots.has(oid));
           if (!trusted) {
-            await wh.delete('Webhook lạ bị hệ thống an ninh xóa').catch(() => {});
+            await wh.delete('Webhook lạ bị hệ thống xóa').catch(() => {});
             const embed = new EmbedBuilder().setColor(0xE74C3C).setTitle('🧹 QUÉT AN NINH: XÓA WEBHOOK LẠ')
-              .setDescription(`Đã xóa webhook lạ tại kênh ${ch}.\nChủ webhook: ${wh.owner ? wh.owner.tag : 'Không xác định'}`)
+              .setDescription(`Đã xóa webhook lạ tại ${ch}.\nChủ webhook: ${wh.owner ? wh.owner.tag : 'Không rõ'}`)
               .setFooter({ text: vnTime() });
-            await sendLog(guild, embed, true);
+            await sendLog(g, embed, true);
           }
         }
       }
 
-      // 2. Bot lạ
-      for (const m of guild.members.cache.values()) {
-        if (!m.user.bot) continue;
-        if (m.id === client.user.id || trustedBots.has(m.id)) continue;
-        const res = await findAuditExecutor(guild, AuditLogEvent.BotAdd, m.id, 5 * 60 * 1000, true);
-        if (res && isTongChu(res.executor)) { trustedBots.add(m.id); continue; }
-        await m.kick('Bot lạ bị quét an ninh trục xuất').catch(() => {});
-        const embed = new EmbedBuilder().setColor(0xE74C3C).setTitle('🧹 QUÉT AN NINH: TRỤC XUẤT BOT LẠ')
-          .setDescription(`Đã trục xuất bot lạ **${m.user.tag}** (${m.id}) không nằm trong danh sách cho phép.`)
-          .setFooter({ text: vnTime() });
-        await sendLog(guild, embed, true);
-      }
-
-      // 3. Role có quyền nguy hiểm
-      for (const role of guild.roles.cache.values()) {
-        if (role.id === guild.id || isSafeRole(role)) continue;
-        if (DANGEROUS_PERM_FLAGS.some(p => role.permissions.has(p))) {
-          await removeDangerousPermissions(role);
+      // 2. Gỡ quyền nguy hiểm của role lạ
+      for (const role of g.roles.cache.values()) {
+        if (role.id === g.id || isSafeRole(role)) continue;
+        if (DANGER_FLAGS.some(p => role.permissions.has(p))) {
+          await removeDangerPerms(role);
           const embed = new EmbedBuilder().setColor(0xF39C12).setTitle('🧹 QUÉT AN NINH: GỠ QUYỀN NGUY HIỂM CỦA ROLE')
-            .setDescription(`Role **${role.name}** có quyền nguy hiểm không được phép. Đã tự động gỡ bỏ.`)
+            .setDescription(`Role **${role.name}** có quyền nguy hiểm không được phép. Đã tự động gỡ.`)
             .setFooter({ text: vnTime() });
-          await sendLog(guild, embed, false);
+          await sendLog(g, embed, false);
         }
       }
 
-      // 4. @everyone có quyền nguy hiểm
-      const everyoneRole = guild.roles.everyone;
-      if (DANGEROUS_PERM_FLAGS.some(p => everyoneRole.permissions.has(p))) {
-        await removeDangerousPermissions(everyoneRole);
+      // 3. @everyone có quyền nguy hiểm
+      const everyone = g.roles.everyone;
+      if (DANGER_FLAGS.some(p => everyone.permissions.has(p))) {
+        await removeDangerPerms(everyone);
         const embed = new EmbedBuilder().setColor(0xF39C12).setTitle('🧹 QUÉT AN NINH: GỠ QUYỀN NGUY HIỂM CỦA @everyone')
-          .setDescription('@everyone có quyền nguy hiểm. Đã tự động gỡ bỏ.')
-          .setFooter({ text: vnTime() });
-        await sendLog(guild, embed, false);
+          .setDescription('@everyone có quyền nguy hiểm. Đã tự động gỡ.').setFooter({ text: vnTime() });
+        await sendLog(g, embed, false);
       }
 
-      // 5. Thành viên thường giữ role có quyền nguy hiểm
-      for (const m of guild.members.cache.values()) {
-        if (isProtectedMember(m)) continue;
+      // 4. Thành viên thường giữ role nguy hiểm
+      for (const m of g.members.cache.values()) {
+        if (isProtected(m)) continue;
         for (const role of m.roles.cache.values()) {
-          if (role.id === guild.id || isSafeRole(role)) continue;
-          if (DANGEROUS_PERM_FLAGS.some(p => role.permissions.has(p))) {
+          if (role.id === g.id || isSafeRole(role)) continue;
+          if (DANGER_FLAGS.some(p => role.permissions.has(p))) {
             await m.roles.remove(role).catch(() => {});
             const embed = new EmbedBuilder().setColor(0xE74C3C).setTitle('🧹 QUÉT AN NINH: GỠ ROLE NGUY HIỂM KHỎI THÀNH VIÊN')
-              .setDescription(`Đã gỡ role **${role.name}** khỏi ${m} vì role này có quyền nguy hiểm.`)
+              .setDescription(`Đã gỡ role **${role.name}** khỏi ${m} vì role có quyền nguy hiểm.`)
               .setFooter({ text: vnTime() });
-            await sendLog(guild, embed, true);
+            await sendLog(g, embed, true);
           }
         }
       }
     }
-  } catch (e) { console.error('Lỗi proactiveSweep:', e.message); }
-  finally { sweepRunning = false; }
+  } catch (e) { console.error('proactiveSweep:', e.message); }
+  finally { sweepBusy = false; }
 }
 
+// ====== DANH SÁCH LỆNH SLASH ======
+const commands = [
+  new SlashCommandBuilder().setName('help').setDescription('Hướng dẫn Hệ Thống Bá Khí'),
+  new SlashCommandBuilder().setName('ping').setDescription('Kiểm tra tốc độ hệ thống'),
+  new SlashCommandBuilder().setName('serverinfo').setDescription('Thông tin server'),
+  new SlashCommandBuilder().setName('userinfo').setDescription('Thông tin thành viên').addUserOption(o => o.setName('user').setDescription('Chọn người').setRequired(false)),
+  new SlashCommandBuilder().setName('homnay').setDescription('Xem ngày giờ Việt Nam hôm nay'),
+  new SlashCommandBuilder().setName('xem-mau').setDescription('Xem trước mẫu tin nhắn hệ thống (Tông Chủ)')
+    .addStringOption(o => o.setName('loai').setDescription('Chọn mẫu').setRequired(true)
+      .addChoices(
+        { name: 'Chào mừng nhập môn', value: 'welcome' },
+        { name: 'Phi thăng (tạm biệt)', value: 'farewell' },
+        { name: 'Trục xuất (ban)', value: 'exile' }
+      )),
+  new SlashCommandBuilder().setName('say').setDescription('Bot nói thay (Tông Chủ)')
+    .addStringOption(o => o.setName('noidung').setDescription('Nội dung').setRequired(true)),
+  new SlashCommandBuilder().setName('clear').setDescription('Xóa tin nhắn (Tông Chủ)')
+    .addIntegerOption(o => o.setName('soluong').setDescription('1-100').setRequired(true).setMinValue(1).setMaxValue(100)),
+  new SlashCommandBuilder().setName('them-bot').setDescription('Thêm bot vào danh sách tin tưởng tạm thời (Tông Chủ)')
+    .addUserOption(o => o.setName('bot').setDescription('Bot muốn tin tưởng').setRequired(true)),
+].map(c => c.toJSON());
+
 // ====== READY ======
-client.once('ready', () => {
+client.once('ready', async () => {
   console.log(`🐉 Hệ Thống Bá Khí online: ${client.user.tag}`);
-  client.user.setActivity('Trấn giữ Bá Khí Tông', { type: 3 });
+  client.user.setActivity('Trấn giữ Bá Khí Tông', { type: ActivityType.Watching });
+
   trustedBots.add(client.user.id);
   for (const id of ALLOWED_BOTS) trustedBots.add(id);
+
+  try {
+    for (const g of client.guilds.cache.values()) {
+      await g.commands.set(commands).catch(() => {});
+    }
+  } catch (e) { console.error('Lỗi đăng ký lệnh ready:', e); }
 
   setTimeout(proactiveSweep, 15000);
   setInterval(proactiveSweep, 60000);
 });
 
-// ====== CHÀO MỪNG + AUTO ROLE TIỂU BỐI + CHẶN BOT LẠ / RAID ======
+client.on('guildCreate', async g => {
+  try {
+    await g.commands.set(commands).catch(() => {});
+    await ensureBotPerms(g);
+  } catch (e) { console.error('guildCreate:', e); }
+});
+
+// ====== CHÀO MỪNG + BOT LẠ + RAID ======
 client.on('guildMemberAdd', async (member) => {
   try {
-    const guild = member.guild;
+    const g = member.guild;
     const now = Date.now();
 
     if (member.user.bot) {
       if (member.id === client.user.id) return;
-      let adderRes = await findAuditExecutor(guild, AuditLogEvent.BotAdd, member.id, 10000, true);
-      if (!adderRes) { await new Promise(r => setTimeout(r, 2500)); adderRes = await findAuditExecutor(guild, AuditLogEvent.BotAdd, member.id, 12000, true); }
-      if (!adderRes || !adderRes.executor) {
-        await sendExileReport(guild, { target: member.user, reason: 'Bot lạ vào server nhưng không xác định được người thêm. Chờ Tông Chủ kiểm tra!', action: 'CẢNH BÁO BOT LẠ - KHÔNG TỰ KICK', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+      if (trustedBots.has(member.id)) return;
+
+      let res = await findExec(g, AuditLogEvent.BotAdd, member.id, 10000, true);
+      if (!res) {
+        await new Promise(r => setTimeout(r, 3000));
+        res = await findExec(g, AuditLogEvent.BotAdd, member.id, 15000, true);
+      }
+
+      if (!res || !res.executor) {
+        await sendExile(g, {
+          target: member.user,
+          reason: 'Bot lạ vào server nhưng không xác định được người thêm. KHÔNG tự kick để tránh đá nhầm bot nhạc.',
+          action: 'CẢNH BÁO BOT LẠ - CHỜ TÔNG CHỦ',
+          actorTag: 'Hệ Thống Giám Sát',
+          protectedCase: true
+        });
         return;
       }
-      if (!isTongChu(adderRes.executor)) {
-        await member.kick('Bot lạ không được phép vào tông môn').catch(() => {});
-        await sendExileReport(guild, { target: member.user, reason: `Bot lạ được thêm bởi ${adderRes.executor.user.tag} (không phải Tông Chủ)`, action: 'KICK BOT LẠ', actorTag: 'Hệ Thống Giám Sát' });
-      } else trustedBots.add(member.id);
+
+      if (isTongChu(res.executor)) {
+        trustedBots.add(member.id);
+        return;
+      }
+
+      await member.kick('Bot lạ không được phép vào tông môn').catch(() => {});
+      await sendExile(g, {
+        target: member.user,
+        reason: `Bot lạ được thêm bởi ${res.executor.user.tag} (không phải Tông Chủ)`,
+        action: 'KICK BOT LẠ',
+        actorTag: 'Hệ Thống Giám Sát'
+      });
       return;
     }
 
-    if (now < raidModeUntil && member.user.createdTimestamp > now - 7 * 24 * 3600 * 1000) {
+    if (now < raidUntil && member.user.createdTimestamp > now - 7 * 86400000) {
       await member.kick('Đang trong Raid Mode (tài khoản mới)').catch(() => {});
       return;
     }
-    raidJoins = raidJoins.filter(t => now - t < RAID_WINDOW_MS);
+
+    raidJoins = raidJoins.filter(t => now - t < RAID_WIN);
     raidJoins.push(now);
-    if (raidJoins.length >= 5 && now > raidModeUntil) {
-      raidModeUntil = now + RAID_MODE_MS;
+    if (raidJoins.length >= 5 && now > raidUntil) {
+      raidUntil = now + RAID_MS;
       raidJoins = [];
-      await sendExileReport(guild, { target: null, reason: 'Phát hiện >=5 tài khoản vào liên tiếp trong 30 giây. Đã bật Raid Mode 10 phút!', action: 'CẢNH BÁO RAID JOIN', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+      await sendExile(g, {
+        target: null,
+        reason: 'Phát hiện >=5 tài khoản vào liên tiếp trong 30 giây. Đã bật Raid Mode 10 phút!',
+        action: 'CẢNH BÁO RAID JOIN',
+        actorTag: 'Hệ Thống Giám Sát',
+        protectedCase: true
+      });
     }
 
-    const role = guild.roles.cache.find(r => /tiểu bối|tieu boi/i.test(r.name));
+    const role = g.roles.cache.find(r => /tiểu bối|tieu boi/i.test(r.name));
     let assigned = false;
     if (role) {
-      const check = canAssignRole(guild, role);
+      const check = canAssign(g, role);
       if (check.ok) { await member.roles.add(role).catch(() => {}); assigned = true; }
-      else console.log(`⚠️ Không cấp được role "${role.name}": ${check.reason}`);
+      else console.log(`⚠️ Không cấp được role ${role.name}: ${check.reason}`);
     }
 
-    const welcomeCh = getWelcomeChannel(guild) || getBanTraChannel(guild);
-    if (welcomeCh) {
+    const wCh = chWelcome(g) || chBanTra(g);
+    if (wCh) {
       const roleText = assigned && role ? `**${role.name}**` : 'chưa được cấp role';
-      const banTra = getBanTraChannel(guild);
-      const introText = banTra ? `<#${banTra.id}>` : 'kênh bàn trà';
+      const bt = chBanTra(g);
+      const intro = bt ? `<#${bt.id}>` : 'kênh bàn trà';
       const embed = new EmbedBuilder()
         .setTitle('🐉 BÁ KHÍ TÔNG NGHÊNH ĐÓN TÂN ĐỆ TỬ')
         .setColor(0xE74C3C)
-        .setDescription(`Lại thêm một tiểu bối bước chân vào **Bá Khí Tông**: ${member}!\n\nNgươi đã được ban role ${roleText}.\nHãy vào ${introText} giới thiệu bản thân để chứng minh khí phách, đừng để bản hệ thống khinh thường!`)
+        .setDescription(`Lại thêm một tiểu bối bước chân vào **Bá Khí Tông**: ${member}!\n\nNgươi đã được ban role ${roleText}.\nHãy vào ${intro} giới thiệu bản thân để chứng minh khí phách, đừng để bản hệ thống khinh thường!`)
         .setThumbnail(member.user.displayAvatarURL())
         .setFooter({ text: 'Không tu đạo, tu khí phách — Bá Khí Tông' });
-      await welcomeCh.send({ embeds: [embed] }).catch(() => {});
+      await wCh.send({ embeds: [embed] }).catch(() => {});
     }
-  } catch (e) { console.error('Lỗi guildMemberAdd:', e); }
+  } catch (e) { console.error('guildMemberAdd:', e); }
 });
 
 // ====== TẠM BIỆT ======
 client.on('guildMemberRemove', async (member) => {
   try {
-    const guild = member.guild;
+    const g = member.guild;
     if (member.user.bot) return;
-    const kickRes = await findAuditExecutor(guild, AuditLogEvent.MemberKick, member.id, 12000, true);
-    const banRes = await findAuditExecutor(guild, AuditLogEvent.MemberBanAdd, member.id, 12000, true);
+
+    const kickRes = await findExec(g, AuditLogEvent.MemberKick, member.id, 12000, true);
+    const banRes = await findExec(g, AuditLogEvent.MemberBanAdd, member.id, 12000, true);
 
     if (kickRes) {
       const exec = kickRes.executor;
       if (exec.id !== client.user.id && !isTongChu(exec)) {
-        await sendExileReport(guild, { target: member.user, reason: `Bị ${exec.user.tag} kick khỏi server (Lý do: ${kickRes.entry.reason || 'Không rõ'})`, action: 'CẢNH BÁO KICK KHÔNG QUA TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+        await sendExile(g, { target: member.user, reason: `Bị ${exec.user.tag} kick (Lý do: ${kickRes.entry.reason || 'Không rõ'})`, action: 'CẢNH BÁO KICK KHÔNG QUA TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
       }
       return;
     }
     if (banRes) {
       const exec = banRes.executor;
       if (exec.id !== client.user.id && !isTongChu(exec)) {
-        await sendExileReport(guild, { target: member.user, reason: `Bị ${exec.user.tag} ban khỏi server (Lý do: ${banRes.entry.reason || 'Không rõ'})`, action: 'CẢNH BÁO BAN KHÔNG QUA TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+        await sendExile(g, { target: member.user, reason: `Bị ${exec.user.tag} ban (Lý do: ${banRes.entry.reason || 'Không rõ'})`, action: 'CẢNH BÁO BAN KHÔNG QUA TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
       }
       return;
     }
 
-    const farewellCh = getFarewellChannel(guild);
-    if (farewellCh) {
+    const fCh = chFarewell(g);
+    if (fCh) {
       const embed = new EmbedBuilder()
         .setTitle('🍂 MỘT KẺ NHỤC CHÍ PHI THĂNG (BỎ CHẠY)')
         .setColor(0x7F8C8D)
         .setDescription(`**${member.user.tag}** vừa nhục nhã phi thăng khỏi Bá Khí Tông.\n\nKẻ không đủ khí phách thì không trụ nổi nơi này. Đi đi, đừng ngoảnh mặt lại kẻo thiên hạ chê cười!`)
         .setThumbnail(member.user.displayAvatarURL())
         .setFooter({ text: 'Bá Khí Tông — Chỉ giữ người có khí phách' });
-      await farewellCh.send({ embeds: [embed] }).catch(() => {});
+      await fCh.send({ embeds: [embed] }).catch(() => {});
     }
   } catch {}
 });
 
-// ====== TIN NHẮN: BẪY NGOẠI ĐẠO + SPAM TỐC ĐỘ ======
+// ====== TIN NHẮN ======
 client.on('messageCreate', async (message) => {
   if (!message.guild || message.author.bot) return;
   const member = message.member;
@@ -491,22 +539,22 @@ client.on('messageCreate', async (message) => {
   const content = message.content || '';
   const now = Date.now();
 
-  const ngoaiDao = getNgoaiDaoChannel(message.guild);
-  if (ngoaiDao && message.channelId === ngoaiDao.id) {
-    const hasSpawn = message.attachments.size > 0 || message.embeds.length > 0 || message.stickers.size > 0 || /(https?:\/\/|discord\.gg|discord\.com\/invite)/i.test(content);
-    if (hasSpawn) {
+  const nd = chNgoaiDao(message.guild);
+  if (nd && message.channelId === nd.id) {
+    const spawn = message.attachments.size > 0 || message.embeds.length > 0 || message.stickers.size > 0 || /(https?:\/\/|discord\.gg|discord\.com\/invite)/i.test(content);
+    if (spawn) {
       await message.delete().catch(() => {});
-      if (isProtectedMember(member)) {
-        await sendExileReport(message.guild, { target: member.user, reason: 'Spawn hình ảnh/liên kết tại #ngoại-đạo (Thuộc diện Trưởng Lão trở lên)', action: 'ĐÃ XÓA TIN NHẮN - CHỜ TÔNG CHỦ XỬ LÝ', actorTag: 'Hệ Thống Bá Khí', protectedCase: true });
+      if (isProtected(member)) {
+        await sendExile(message.guild, { target: member.user, reason: 'Spawn ảnh/link tại #ngoại-đạo (Thuộc diện Trưởng Lão trở lên)', action: 'ĐÃ XÓA - CHỜ TÔNG CHỦ XỬ LÝ', actorTag: 'Hệ Thống Bá Khí', protectedCase: true });
       } else {
-        await safePunishMember(message.guild, member, 'ban', 'Dám spawn hình ảnh/liên kết bẩn bửa tại Ngoại Đạo', 'Hệ Thống Bá Khí');
+        await safePunish(message.guild, member, 'ban', 'Dám spawn ảnh/liên kết bẩn bửa tại Ngoại Đạo', 'Hệ Thống Bá Khí');
       }
       return;
     }
     return;
   }
 
-  if (isProtectedMember(member)) return;
+  if (isProtected(member)) return;
 
   if (/(https?:\/\/|discord\.gg|discord\.com\/invite)/i.test(content) && !member.permissions.has(PermissionFlagsBits.ManageMessages)) {
     await message.delete().catch(() => {});
@@ -520,11 +568,12 @@ client.on('messageCreate', async (message) => {
     return;
   }
 
-  const times = (spamMap.get(member.id) || []).filter(t => now - t < 6000);
-  times.push(now);
-  spamMap.set(member.id, times);
+  const arr = (spamMap.get(member.id) || []).filter(t => now - t < 6000);
+  arr.push(now);
+  spamMap.set(member.id, arr);
 
-  if (times.length >= 3) {
+  if (arr.length >= 3) {
+    spamMap.set(member.id, []);
     await message.delete().catch(() => {});
     const warnMsg = await message.channel.send(`${member}, Mồm có điện hay sao, nói nhanh vậy!`).catch(() => null);
     if (warnMsg) setTimeout(() => warnMsg.delete().catch(() => {}), 5000);
@@ -534,10 +583,10 @@ client.on('messageCreate', async (message) => {
       .setFooter({ text: vnTime() });
     await sendLog(message.guild, embed, false);
 
-    const rec = warnMap.get(member.id) || { count: 0, first: now };
+    const rec = warns.get(member.id) || { count: 0, first: now };
     if (now - rec.first > 60000) { rec.count = 0; rec.first = now; }
     rec.count++;
-    warnMap.set(member.id, rec);
+    warns.set(member.id, rec);
 
     if (rec.count >= 2 && member.moderatable) {
       await member.timeout(10 * 60 * 1000, 'Spam chat quá nhanh').catch(() => {});
@@ -551,24 +600,28 @@ client.on('messageCreate', async (message) => {
 });
 
 async function warnUser(member, channel, reason) {
-  if (isProtectedMember(member)) return;
+  if (isProtected(member)) return;
   const now = Date.now();
-  const rec = warnMap.get(member.id) || { count: 0, first: now };
+  const rec = warns.get(member.id) || { count: 0, first: now };
   if (now - rec.first > 60000) { rec.count = 0; rec.first = now; }
   rec.count++;
-  warnMap.set(member.id, rec);
+  warns.set(member.id, rec);
+
   channel.send(`${member}, ${reason} (Cảnh báo ${rec.count}/2)`).then(m => setTimeout(() => m.delete().catch(() => {}), 5000)).catch(() => {});
-  if (rec.count >= 2 && member.moderatable) { warnMap.delete(member.id); await member.timeout(10 * 60 * 1000, reason).catch(() => {}); }
+  if (rec.count >= 2 && member.moderatable) {
+    warns.delete(member.id);
+    await member.timeout(10 * 60 * 1000, reason).catch(() => {});
+  }
 }
 
 // ====== LOG XÓA TIN NHẮN ======
 client.on('messageDelete', async (message) => {
   try {
     if (!message.guild || message.author?.id === client.user.id) return;
-    const res = await findAuditExecutor(message.guild, AuditLogEvent.MessageDelete, message.author?.id, 10000, false);
+    const res = await findExec(message.guild, AuditLogEvent.MessageDelete, message.author?.id, 10000, false);
     if (res && res.executor.id === client.user.id) return;
 
-    const executorText = res?.executor ? `${res.executor.user.tag} (${res.executor.id})` : 'Không xác định';
+    const execText = res?.executor ? `${res.executor.user.tag} (${res.executor.id})` : 'Không xác định';
     const authorText = message.author ? `${message.author.tag} (${message.author.id})` : 'Không rõ';
     const contentText = (message.content || '[Không có nội dung / ảnh]').slice(0, 300);
 
@@ -576,22 +629,23 @@ client.on('messageDelete', async (message) => {
       .setDescription(`Một tin nhắn đã bị xóa tại ${message.channel}.`)
       .addFields(
         { name: 'Tác giả tin nhắn', value: authorText, inline: true },
-        { name: 'Người xóa', value: executorText, inline: true },
+        { name: 'Người xóa', value: execText, inline: true },
         { name: 'Nội dung', value: contentText }
       ).setFooter({ text: vnTime() });
     await sendLog(message.guild, embed, false);
-  } catch (e) { console.error('Lỗi messageDelete log:', e.message); }
+  } catch (e) { console.error('messageDelete:', e.message); }
 });
 
 client.on('messageDeleteBulk', async (messages, channel) => {
   try {
     if (!channel.guild) return;
-    const res = await findAuditExecutor(channel.guild, AuditLogEvent.MessageBulkDelete, channel.id, 10000, false);
+    const res = await findExec(channel.guild, AuditLogEvent.MessageBulkDelete, channel.id, 10000, false);
     if (res && res.executor.id === client.user.id) return;
-    const executorText = res?.executor ? `${res.executor.user.tag} (${res.executor.id})` : 'Không xác định';
+    const execText = res?.executor ? `${res.executor.user.tag} (${res.executor.id})` : 'Không xác định';
     const embed = new EmbedBuilder().setColor(0xE67E22).setTitle('🗑️ XÓA HÀNG LOẠT TIN NHẮN')
       .setDescription(`Đã xóa **${messages.size}** tin nhắn tại ${channel}.`)
-      .addFields({ name: 'Người xóa', value: executorText, inline: true }).setFooter({ text: vnTime() });
+      .addFields({ name: 'Người xóa', value: execText, inline: true })
+      .setFooter({ text: vnTime() });
     await sendLog(channel.guild, embed, false);
   } catch {}
 });
@@ -601,48 +655,48 @@ client.on('voiceStateUpdate', async (oldState, newState) => {
   try {
     const member = newState.member || oldState.member;
     if (!member || member.user.bot) return;
-    const guild = newState.guild || oldState.guild;
+    const g = newState.guild || oldState.guild;
     let desc = null;
     if (newState.channelId && oldState.channelId !== newState.channelId) {
       desc = oldState.channelId
-        ? `**${member.user.tag}** chuyển từ **${oldState.channel?.name || 'Không rõ'}** sang **${newState.channel?.name || 'Không rõ'}**`
-        : `**${member.user.tag}** vào phòng **${newState.channel?.name || 'Không rõ'}**`;
+        ? `**${member.user.tag}** chuyển từ **${oldState.channel?.name || '?'}** sang **${newState.channel?.name || '?'}**`
+        : `**${member.user.tag}** vào phòng **${newState.channel?.name || '?'}**`;
     } else if (!newState.channelId && oldState.channelId) {
-      desc = `**${member.user.tag}** rời phòng **${oldState.channel?.name || 'Không rõ'}**`;
+      desc = `**${member.user.tag}** rời phòng **${oldState.channel?.name || '?'}**`;
     }
     if (!desc) return;
     const embed = new EmbedBuilder().setColor(0x1ABC9C).setTitle('🔊 HOẠT ĐỘNG VOICE').setDescription(desc).setFooter({ text: vnTime() });
-    await sendLog(guild, embed, false);
+    await sendLog(g, embed, false);
   } catch {}
 });
 
-// ====== LOG CẤP / THÁO ROLE + CHẶN CẤP ROLE CAO ======
-client.on('guildMemberUpdate', async (oldMember, newMember) => {
+// ====== LOG CẤP / THÁO ROLE + CHẶN ROLE CAO ======
+client.on('guildMemberUpdate', async (oldM, newM) => {
   try {
-    const added = newMember.roles.cache.filter(r => !oldMember.roles.cache.has(r.id));
-    const removed = oldMember.roles.cache.filter(r => !newMember.roles.cache.has(r.id));
+    const added = newM.roles.cache.filter(r => !oldM.roles.cache.has(r.id));
+    const removed = oldM.roles.cache.filter(r => !newM.roles.cache.has(r.id));
     if (!added.size && !removed.size) return;
 
-    const res = await findAuditExecutor(newMember.guild, AuditLogEvent.MemberRoleUpdate, newMember.id, 12000, false);
+    const res = await findExec(newM.guild, AuditLogEvent.MemberRoleUpdate, newM.id, 12000, false);
     const exec = res?.executor;
     if (exec && exec.id === client.user.id) return;
 
-    const dangerousAdded = added.some(r => DANGEROUS_PERM_FLAGS.some(p => r.permissions.has(p)) || /trưởng lão|hộ pháp|chấp pháp|tông chủ/i.test(r.name));
-    if (dangerousAdded && (!exec || !isTongChu(exec))) {
+    const dangerAdded = added.some(r => DANGER_FLAGS.some(p => r.permissions.has(p)) || /trưởng lão|hộ pháp|chấp pháp|tông chủ/i.test(r.name));
+    if (dangerAdded && (!exec || !isTongChu(exec))) {
       for (const r of added.values()) {
-        if (DANGEROUS_PERM_FLAGS.some(p => r.permissions.has(p)) || /trưởng lão|hộ pháp|chấp pháp|tông chủ/i.test(r.name)) {
-          await newMember.roles.remove(r).catch(() => {});
+        if (DANGER_FLAGS.some(p => r.permissions.has(p)) || /trưởng lão|hộ pháp|chấp pháp|tông chủ/i.test(r.name)) {
+          await newM.roles.remove(r).catch(() => {});
         }
       }
-      await sendExileReport(newMember.guild, {
-        target: exec?.user || newMember.user,
-        reason: exec ? `Cố cấp role cao (${added.map(r => r.name).join(', ')}) cho ${newMember.user.tag} trái phép` : `Phát hiện cấp role cao trái phép (${added.map(r => r.name).join(', ')}) cho ${newMember.user.tag}`,
-        action: exec && isProtectedMember(exec) ? 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)' : 'GỠ ROLE + XỬ LÝ',
+      await sendExile(newM.guild, {
+        target: exec?.user || newM.user,
+        reason: `Cố cấp role cao (${added.map(r => r.name).join(', ')}) cho ${newM.user.tag} trái phép`,
+        action: exec && isProtected(exec) ? 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)' : 'GỠ ROLE + XỬ LÝ',
         actorTag: 'Hệ Thống Giám Sát',
-        protectedCase: exec ? isProtectedMember(exec) : true
+        protectedCase: exec ? isProtected(exec) : true
       });
-      if (exec && !isProtectedMember(exec)) {
-        await safePunishMember(newMember.guild, exec, 'kick', `Cấp role cao trái phép cho ${newMember.user.tag}`, 'Hệ Thống Giám Sát');
+      if (exec && !isProtected(exec)) {
+        await safePunish(newM.guild, exec, 'kick', `Cấp role cao trái phép cho ${newM.user.tag}`, 'Hệ Thống Giám Sát');
       }
       return;
     }
@@ -652,97 +706,212 @@ client.on('guildMemberUpdate', async (oldMember, newMember) => {
     if (added.size) lines.push(`➕ Cấp: ${added.map(r => `**${r.name}**`).join(', ')}`);
     if (removed.size) lines.push(`➖ Tháo: ${removed.map(r => `**${r.name}**`).join(', ')}`);
     const embed = new EmbedBuilder().setColor(removed.size ? 0xE67E22 : 0x2ECC71).setTitle('🎭 THAY ĐỔI VAI TRÒ THÀNH VIÊN')
-      .setDescription(`Thành viên: ${newMember}\nNgười thực hiện: ${execText}`)
-      .addFields({ name: 'Chi tiết', value: lines.join('\n').slice(0, 1024) }).setFooter({ text: vnTime() });
-    await sendLog(newMember.guild, embed, false);
+      .setDescription(`Thành viên: ${newM}\nNgười thực hiện: ${execText}`)
+      .addFields({ name: 'Chi tiết', value: lines.join('\n').slice(0, 1024) })
+      .setFooter({ text: vnTime() });
+    await sendLog(newM.guild, embed, false);
   } catch {}
 });
 
-// ====== BẮT BAN NATIVE ======
+// ====== CHỐNG NUKE / BAN / KÊNH / ROLE / WEBHOOK ======
 client.on('guildBanAdd', async (ban) => {
   try {
-    const guild = ban.guild;
-    const res = await findAuditExecutor(guild, AuditLogEvent.MemberBanAdd, ban.user.id, 12000, false);
+    const g = ban.guild;
+    const res = await findExec(g, AuditLogEvent.MemberBanAdd, ban.user.id, 12000, false);
     if (!res) return;
     const exec = res.executor;
     if (exec.id === client.user.id || isTongChu(exec)) return;
-    const nuke = trackAnomaly(guild, exec.id, 'ban', 2, ANOMALY_WINDOW_MS);
-    if (nuke) await handleAnomaly(guild, exec, `Ban liên tiếp nhiều người (Nghi vấn Nuke) - nạn nhân gần nhất: ${ban.user.tag}`, true);
-    else await sendExileReport(guild, { target: ban.user, reason: `Bị ${exec.user.tag} ban (Lý do: ${res.entry.reason || 'Không rõ'})`, action: 'CẢNH BÁO BAN KHÔNG QUA TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+    if (trackAnomaly(g, exec.id, 'ban', 2)) await handleAnomaly(g, exec, `Ban liên tiếp nhiều người (nạn nhân gần nhất: ${ban.user.tag})`, true);
+    else await sendExile(g, { target: ban.user, reason: `Bị ${exec.user.tag} ban (Lý do: ${res.entry.reason || 'Không rõ'})`, action: 'CẢNH BÁO BAN KHÔNG QUA TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
   } catch {}
 });
 
-// ====== CHỐNG NUKE KÊNH / ROLE / NÂNG QUYỀN ======
 client.on('channelDelete', async (channel) => {
   if (!channel.guild) return;
-  const res = await findAuditExecutor(channel.guild, AuditLogEvent.ChannelDelete, channel.id, 12000, false);
+  const res = await findExec(channel.guild, AuditLogEvent.ChannelDelete, channel.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
   if (exec.id === client.user.id || isTongChu(exec)) return;
-  if (isProtectedMember(exec)) { await sendExileReport(channel.guild, { target: exec.user, reason: `Xóa kênh ${channel.name}`, action: 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)', actorTag: 'Hệ Thống Giám Sát', protectedCase: true }); return; }
-  const anomaly = trackAnomaly(channel.guild, exec.id, 'channelDelete', 2, ANOMALY_WINDOW_MS);
-  if (anomaly) await handleAnomaly(channel.guild, exec, `Xóa liên tiếp nhiều kênh (gần nhất: ${channel.name})`, true);
-  else await sendExileReport(channel.guild, { target: exec.user, reason: `Xóa kênh ${channel.name} trái phép`, action: 'CẢNH BÁO XÓA KÊNH - CHỜ TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+  if (isProtected(exec)) { await sendExile(channel.guild, { target: exec.user, reason: `Xóa kênh ${channel.name}`, action: 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)', actorTag: 'Hệ Thống Giám Sát', protectedCase: true }); return; }
+  if (trackAnomaly(channel.guild, exec.id, 'channelDelete', 2)) await handleAnomaly(channel.guild, exec, `Xóa liên tiếp nhiều kênh (gần nhất: ${channel.name})`, true);
+  else await sendExile(channel.guild, { target: exec.user, reason: `Xóa kênh ${channel.name} trái phép`, action: 'CẢNH BÁO XÓA KÊNH - CHỜ TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
 });
 
 client.on('channelCreate', async (channel) => {
   if (!channel.guild) return;
-  await ensureBotPermissionsForChannel(channel);
-  const res = await findAuditExecutor(channel.guild, AuditLogEvent.ChannelCreate, channel.id, 12000, false);
+  await ensureChannelPerm(channel);
+  const res = await findExec(channel.guild, AuditLogEvent.ChannelCreate, channel.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
   if (exec.id === client.user.id || isTongChu(exec)) return;
-  const anomaly = trackAnomaly(channel.guild, exec.id, 'channelCreate', 4, ANOMALY_WINDOW_MS);
-  if (anomaly) await handleAnomaly(channel.guild, exec, 'Tạo kênh hàng loạt bất thường (Nghi vấn Spam/Nuke)', false);
+  if (trackAnomaly(channel.guild, exec.id, 'channelCreate', 4)) await handleAnomaly(channel.guild, exec, 'Tạo kênh hàng loạt bất thường', false);
 });
 
 client.on('roleDelete', async (role) => {
-  const res = await findAuditExecutor(role.guild, AuditLogEvent.RoleDelete, role.id, 12000, false);
+  const res = await findExec(role.guild, AuditLogEvent.RoleDelete, role.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
   if (exec.id === client.user.id || isTongChu(exec)) return;
-  if (isProtectedMember(exec)) { await sendExileReport(role.guild, { target: exec.user, reason: `Xóa role ${role.name}`, action: 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)', actorTag: 'Hệ Thống Giám Sát', protectedCase: true }); return; }
-  const anomaly = trackAnomaly(role.guild, exec.id, 'roleDelete', 2, ANOMALY_WINDOW_MS);
-  if (anomaly) await handleAnomaly(role.guild, exec, `Xóa liên tiếp nhiều role (gần nhất: ${role.name})`, true);
-  else await sendExileReport(role.guild, { target: exec.user, reason: `Xóa role ${role.name} trái phép`, action: 'CẢNH BÁO PHÁ ROLE - CHỜ TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
+  if (isProtected(exec)) { await sendExile(role.guild, { target: exec.user, reason: `Xóa role ${role.name}`, action: 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)', actorTag: 'Hệ Thống Giám Sát', protectedCase: true }); return; }
+  if (trackAnomaly(role.guild, exec.id, 'roleDelete', 2)) await handleAnomaly(role.guild, exec, `Xóa liên tiếp nhiều role (gần nhất: ${role.name})`, true);
+  else await sendExile(role.guild, { target: exec.user, reason: `Xóa role ${role.name} trái phép`, action: 'CẢNH BÁO PHÁ ROLE - CHỜ TÔNG CHỦ', actorTag: 'Hệ Thống Giám Sát', protectedCase: true });
 });
 
 client.on('roleCreate', async (role) => {
-  const res = await findAuditExecutor(role.guild, AuditLogEvent.RoleCreate, role.id, 12000, false);
+  const res = await findExec(role.guild, AuditLogEvent.RoleCreate, role.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
   if (exec.id === client.user.id || isTongChu(exec)) return;
-  const anomaly = trackAnomaly(role.guild, exec.id, 'roleCreate', 3, ANOMALY_WINDOW_MS);
-  if (anomaly) await handleAnomaly(role.guild, exec, 'Tạo role hàng loạt bất thường', false);
+  if (trackAnomaly(role.guild, exec.id, 'roleCreate', 3)) await handleAnomaly(role.guild, exec, 'Tạo role hàng loạt bất thường', false);
 });
 
-client.on('roleUpdate', async (oldRole, newRole) => {
-  const becameDangerous = DANGEROUS_PERM_FLAGS.some(p => !oldRole.permissions.has(p) && newRole.permissions.has(p));
-  if (!becameDangerous) return;
-  const res = await findAuditExecutor(newRole.guild, AuditLogEvent.RoleUpdate, newRole.id, 12000, false);
+client.on('roleUpdate', async (oldR, newR) => {
+  const becameDanger = DANGER_FLAGS.some(p => !oldR.permissions.has(p) && newR.permissions.has(p));
+  if (!becameDanger) return;
+  const res = await findExec(newR.guild, AuditLogEvent.RoleUpdate, newR.id, 12000, false);
   if (!res) return;
   const exec = res.executor;
   if (exec.id === client.user.id || isTongChu(exec)) return;
-  const safe = oldRole.permissions.toArray().filter(p => !DANGEROUS_PERM_NAMES.includes(p));
-  await newRole.setPermissions(safe).catch(() => {});
-  await sendExileReport(newRole.guild, { target: exec.user, reason: `Cố nâng quyền nguy hiểm cho role **${newRole.name}** — Đã tự động hoàn tác!`, action: isProtectedMember(exec) ? 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)' : 'CHẶN NÂNG QUYỀN + XỬ LÝ', actorTag: 'Hệ Thống Giám Sát', protectedCase: isProtectedMember(exec) });
-  if (!isProtectedMember(exec)) await safePunishMember(newRole.guild, exec, 'ban', `Cố nâng quyền nguy hiểm cho role ${newRole.name}`, 'Hệ Thống Giám Sát');
+
+  const safe = oldR.permissions.toArray().filter(p => !DANGER_NAMES.includes(p));
+  await newR.setPermissions(safe).catch(() => {});
+  await sendExile(newR.guild, {
+    target: exec.user,
+    reason: `Cố nâng quyền nguy hiểm cho role **${newR.name}** — Đã tự động hoàn tác!`,
+    action: isProtected(exec) ? 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)' : 'CHẶN NÂNG QUYỀN + XỬ LÝ',
+    actorTag: 'Hệ Thống Giám Sát',
+    protectedCase: isProtected(exec)
+  });
+  if (!isProtected(exec)) await safePunish(newR.guild, exec, 'ban', `Cố nâng quyền nguy hiểm cho role ${newR.name}`, 'Hệ Thống Giám Sát');
 });
 
 client.on('webhooksUpdate', async (channel) => {
   try {
-    const guild = channel.guild;
-    const res = await findAuditExecutor(guild, AuditLogEvent.WebhookCreate, null, 10000, false);
+    const g = channel.guild;
+    const res = await findExec(g, AuditLogEvent.WebhookCreate, null, 10000, false);
     if (!res) return;
     const exec = res.executor;
     if (exec.id === client.user.id || isTongChu(exec)) return;
-    await sendExileReport(guild, { target: exec.user, reason: `Tạo/cập nhật webhook trái phép tại ${channel}`, action: isProtectedMember(exec) ? 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)' : 'XÓA WEBHOOK + XỬ LÝ', actorTag: 'Hệ Thống Giám Sát', protectedCase: isProtectedMember(exec) });
-    if (!isProtectedMember(exec)) {
+    await sendExile(g, { target: exec.user, reason: `Tạo/cập nhật webhook trái phép tại ${channel}`, action: isProtected(exec) ? 'CẢNH BÁO (ĐỐI TƯỢNG BẢO VỆ)' : 'XÓA WEBHOOK + XỬ LÝ', actorTag: 'Hệ Thống Giám Sát', protectedCase: isProtected(exec) });
+    if (!isProtected(exec)) {
       const hooks = await channel.fetchWebhooks().catch(() => null);
       if (hooks) for (const wh of hooks.values()) if (wh.owner?.id === exec.id) await wh.delete('Webhook trái phép').catch(() => {});
-      await safePunishMember(guild, exec, 'kick', 'Tạo webhook trái phép', 'Hệ Thống Giám Sát');
+      await safePunish(g, exec, 'kick', 'Tạo webhook trái phép', 'Hệ Thống Giám Sát');
     }
   } catch {}
+});
+
+// ====== XỬ LÝ LỆNH SLASH ======
+client.on('interactionCreate', async (interaction) => {
+  if (!interaction.isChatInputCommand()) return;
+  const cmd = interaction.commandName;
+  const tongChu = isTongChu(interaction.member);
+
+  if (cmd === 'help') {
+    const embed = new EmbedBuilder()
+      .setTitle('🐉 HỆ THỐNG BÁ KHÍ — HƯỚNG DẪN')
+      .setColor(0xE74C3C)
+      .setDescription('Hệ Thống Bá Khí — canh gác & phòng thủ 24/7.')
+      .addFields(
+        { name: 'Phòng thủ', value: 'Chống spam tốc độ, ngoại đạo, nuke kênh/role/quyền, webhook lạ.' },
+        { name: 'Nhật ký', value: 'Log cấp/tháo role, vào/rời voice, xóa tin nhắn, cảnh báo spam vào `#nhật-ký-tông`.' },
+        { name: 'Lệnh', value: '`/help` `/ping` `/serverinfo` `/userinfo` `/homnay` `/xem-mau` `/say` `/clear` `/them-bot`' }
+      );
+    return interaction.reply({ embeds: [embed], ephemeral: true });
+  }
+
+  if (cmd === 'ping') return interaction.reply(`🏓 Pong! Độ trễ: **${client.ws.ping}ms**`);
+
+  if (cmd === 'serverinfo') {
+    const g = interaction.guild;
+    const embed = new EmbedBuilder()
+      .setTitle(`🏯 ${g.name}`).setColor(0xE74C3C).setThumbnail(g.iconURL())
+      .addFields(
+        { name: 'Thành viên', value: `${g.memberCount}`, inline: true },
+        { name: 'Chủ server', value: `<@${g.ownerId}>`, inline: true },
+        { name: 'Ngày lập', value: g.createdAt.toLocaleDateString('vi-VN'), inline: true }
+      );
+    return interaction.reply({ embeds: [embed] });
+  }
+
+  if (cmd === 'userinfo') {
+    const target = interaction.options.getUser('user') || interaction.user;
+    const member = await interaction.guild.members.fetch(target.id).catch(() => null);
+    if (!member) return interaction.reply({ content: 'Không tìm thấy người này.', ephemeral: true });
+    const embed = new EmbedBuilder()
+      .setTitle(`📜 Hồ Sơ: ${target.username}`).setColor(0xE74C3C).setThumbnail(target.displayAvatarURL())
+      .addFields(
+        { name: 'Tên hiển thị', value: `${member.displayName}`, inline: true },
+        { name: 'Tham gia', value: member.joinedAt ? member.joinedAt.toLocaleDateString('vi-VN') : 'Không rõ', inline: true }
+      );
+    return interaction.reply({ embeds: [embed] });
+  }
+
+  if (cmd === 'homnay') {
+    const now = new Date(Date.now() + 7 * 3600000);
+    const days = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy'];
+    const embed = new EmbedBuilder()
+      .setTitle('📅 Khí Trời Hôm Nay').setColor(0xE74C3C)
+      .setDescription(`**${days[now.getUTCDay()]}**, **${String(now.getUTCDate()).padStart(2, '0')}/${String(now.getUTCMonth() + 1).padStart(2, '0')}/${now.getUTCFullYear()}**\nGiờ VN: **${String(now.getUTCHours()).padStart(2, '0')}:${String(now.getUTCMinutes()).padStart(2, '0')}**`);
+    return interaction.reply({ embeds: [embed] });
+  }
+
+  if (cmd === 'xem-mau') {
+    if (!tongChu) return interaction.reply({ content: '🩸 Chỉ Tông Chủ mới được xem mẫu!', ephemeral: true });
+    const loai = interaction.options.getString('loai');
+    const u = interaction.user;
+    let embed;
+
+    if (loai === 'welcome') {
+      embed = new EmbedBuilder()
+        .setTitle('🐉 BÁ KHÍ TÔNG NGHÊNH ĐÓN TÂN ĐỆ TỬ')
+        .setColor(0xE74C3C)
+        .setDescription(`Lại thêm một tiểu bối bước chân vào **Bá Khí Tông**: ${u}!\n\nNgươi đã được ban role **Tiểu bối**.\nHãy vào kênh bàn trà giới thiệu bản thân để chứng minh khí phách, đừng để bản hệ thống khinh thường!`)
+        .setThumbnail(u.displayAvatarURL())
+        .setFooter({ text: 'Không tu đạo, tu khí phách — Bá Khí Tông' });
+    } else if (loai === 'farewell') {
+      embed = new EmbedBuilder()
+        .setTitle('🍂 MỘT KẺ NHỤC CHÍ PHI THĂNG (BỎ CHẠY)')
+        .setColor(0x7F8C8D)
+        .setDescription(`**${u.tag}** vừa nhục nhã phi thăng khỏi Bá Khí Tông.\n\nKẻ không đủ khí phách thì không trụ nổi nơi này. Đi đi, đừng ngoảnh mặt lại kẻo thiên hạ chê cười!`)
+        .setThumbnail(u.displayAvatarURL())
+        .setFooter({ text: 'Bá Khí Tông — Chỉ giữ người có khí phách' });
+    } else {
+      embed = new EmbedBuilder()
+        .setColor(0xE74C3C)
+        .setTitle('🚫 THIÊN ĐẠO TRỤC XUẤT')
+        .setDescription(`Thiên đạo lẫn cả toàn tông đã thấy sự bẩn bửa, súc sinh của bạn.\n\n**Kẻ phạm tội:** ${u.tag} (${u.id})\n**Tội trạng:** Spawn ảnh bẩn tại Ngoại Đạo\n\nBạn đã bị trời đất phế căn cơ, tước bỏ mọi tư cách đệ tử Bá Khí Tông và **CÚT ĐI**!`)
+        .addFields(
+          { name: 'Hình phạt', value: 'BAN (Trục xuất vĩnh viễn)', inline: true },
+          { name: 'Người thực thi', value: 'Hệ Thống Bá Khí', inline: true }
+        )
+        .setTimestamp()
+        .setFooter({ text: `Mẫu xem trước • ${vnTime()}` });
+    }
+    return interaction.reply({ embeds: [embed], ephemeral: true });
+  }
+
+  if (cmd === 'say') {
+    if (!tongChu) return interaction.reply({ content: '🩸 Chỉ Tông Chủ mới được dùng /say!', ephemeral: true });
+    const nd = interaction.options.getString('noidung');
+    await interaction.channel.send(nd).catch(() => {});
+    return interaction.reply({ content: '✅ Đã gửi.', ephemeral: true });
+  }
+
+  if (cmd === 'clear') {
+    if (!tongChu) return interaction.reply({ content: '🩸 Chỉ Tông Chủ mới được dùng /clear!', ephemeral: true });
+    const n = interaction.options.getInteger('soluong');
+    await interaction.channel.bulkDelete(n, true).catch(() => {});
+    return interaction.reply({ content: `🧹 Đã dọn ${n} tin nhắn!`, ephemeral: true });
+  }
+
+  if (cmd === 'them-bot') {
+    if (!tongChu) return interaction.reply({ content: '🩸 Chỉ Tông Chủ mới được thêm bot tin tưởng!', ephemeral: true });
+    const botUser = interaction.options.getUser('bot');
+    if (!botUser.bot) return interaction.reply({ content: '❌ Người này không phải bot.', ephemeral: true });
+    trustedBots.add(botUser.id);
+    return interaction.reply({ content: `✅ Đã thêm bot **${botUser.tag}** vào danh sách tin tưởng (tạm thời đến khi bot khởi động lại). Để lưu vĩnh viễn, thêm ID \`${botUser.id}\` vào biến \`ALLOWED_BOTS\` trên Render.`, ephemeral: true });
+  }
 });
 
 client.login(process.env.TOKEN);
